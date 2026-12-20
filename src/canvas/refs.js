@@ -1,6 +1,6 @@
 // Multimodal references of a video node, on the canvas side: connected nodes (role stored on the link,
 // mention name stored on the source node) + continuity sheets of the scene, and the prompt actually sent.
-import { collectInputs, currentOutput, assemblePrompt } from '../util.js';
+import { collectInputs, currentOutput, assemblePrompt, estimate } from '../util.js';
 import { checkRefs, audioDirectionText, roleSupport, normalizeItems, videoCost, KIND_FR } from '../shared/multimodal.js';
 
 export const SHEET_TYPES = [
@@ -70,8 +70,41 @@ export const requestRefs = (items) => items.map((i) => ({ assetId: i.assetId, ro
 export function analyse(model, items, params, settings) {
   if (!model) return null;
   const chk = checkRefs({ caps: model.caps, label: model.label, items, seconds: params?.seconds, storageReady: !!settings?.storage?.ready });
-  const cost = model.provider === 'demo' ? { amount: 0 } : videoCost(model, params?.seconds || 5, items);
+  const cost = model.provider === 'demo' ? { amount: 0 } : model.kind === 'video' ? videoCost(model, params?.seconds || 5, items, params?.resolution) : estimate(model, params);
   return { ...chk, cost };
+}
+
+// Closest model on a provider that accepts direct file uploads, compatible with the current references.
+// Used when a GoodAPI model is blocked only because private HTTPS reference storage is not configured.
+export function fallbackModel(currentModel, catalog, items, params, settings) {
+  if (!currentModel || !items?.length || !catalog?.video?.length) return null;
+  const fold = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const tokenSet = (m) => new Set((fold(`${m.label || ''} ${m.model || ''} ${m.caps?.engine || ''}`).match(/[a-z]+|\d+(?:\.\d+)*/g) || []).filter((t) => t.length > 1));
+  const weight = (t) => (/^\d/.test(t) ? 3 : t === 'flash' || t === 'pro' || t === 'mini' ? 2 : 1);
+  const cur = tokenSet(currentModel);
+  const fit = (m) => {
+    const sec = m.caps?.seconds;
+    let seconds = Number(params?.seconds) || sec?.def || 5;
+    if (sec) { if (sec.min && seconds < sec.min) seconds = sec.min; if (sec.max && seconds > sec.max) seconds = sec.max; }
+    return { ...params, seconds };
+  };
+  let best = null;
+  for (const m of catalog.video) {
+    if (!m || m.id === currentModel.id || m.disabled || m.provider === 'demo' || m.provider === currentModel.provider) continue;
+    const transport = m.caps?.refs?.transport;
+    if (!transport || transport === 'https-url' || transport === 'none') continue;
+    const a = analyse(m, items, fit(m), settings);
+    if (!a || a.errors.length) continue;
+    const cand = tokenSet(m);
+    let score = 0;
+    for (const t of cur) if (cand.has(t)) score += weight(t);
+    if (!score) continue;
+    // Prefer Guagu (direct upload), then other direct providers; Wivy last (requires a confirmed quote).
+    const rank = transport === 'guagu-asset' ? 3 : transport === 'wivy-upload' ? 1 : 2;
+    const cost = a.cost?.amount ?? Number.POSITIVE_INFINITY;
+    if (!best || rank > best.rank || (rank === best.rank && (score > best.score || (score === best.score && cost < best.cost)))) best = { model: m, rank, score, cost };
+  }
+  return best ? best.model : null;
 }
 
 // What breaks if this node switches to another model (never detached silently: the user decides).

@@ -126,4 +126,4 @@ export async function text(job, ctx) {
   return `✦ Réponse de démonstration\n\nTu as demandé : « ${p.slice(0, 400)} »\n\nAvec un vrai modèle texte (GoodAPI GPT-5.6, GPT-6…), la réponse apparaîtrait ici. Choisis un modèle dans le sélecteur pour obtenir un vrai texte.`;
 }
 export async function test() { return { ok: true, message: `Démo prête${hasFfmpeg() ? ' (images, vidéos, texte)' : ' (images, texte — vidéo : installe ffmpeg)'}` }; }
-export default { name: 'demo', label: 'Démo', catalog, image, video, text, test };
+export default { name: 'demo', label: 'Démo', type: 'demo', catalog, image, video, text, test };

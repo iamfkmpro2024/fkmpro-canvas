@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// FKMPro Canvas — local server: serves the app (dist/), the JSON API and the generated files.
+// Videowise — local server: serves the app (dist/), the JSON API and the generated files.
 // Start: node server.mjs [--port 47700] [--no-open]
 import http from 'node:http';
 import fs from 'node:fs';
@@ -9,10 +9,11 @@ import { spawn, spawnSync } from 'node:child_process';
 import { pipeline } from 'node:stream';
 import { APP_DIR, DATA_DIR, publicSettings, patchSettings } from './server/settings.mjs';
 import * as store from './server/store.mjs';
-import { getCatalog, invalidateCatalog, PROVIDERS } from './server/catalog.mjs';
-import { createJob, listJobs, resumeJobs, shutdownJobs, publicAsset, assist, retryCheck, estimateCost, previewJob } from './server/jobs.mjs';
+import { getCatalog, invalidateCatalog, PROVIDERS, providerList } from './server/catalog.mjs';
+import { createJob, listJobs, resumeJobs, shutdownJobs, publicAsset, assist, retryCheck, estimateCost, previewJob, quoteJob } from './server/jobs.mjs';
 import { sweepTransport, testStorage, transportStats, ensureDuration } from './server/transport.mjs';
 import { deriveAsset } from './server/derive.mjs';
+import { previzStart, previzFrame, previzFinish, previzCancel } from './server/previz.mjs';
 import * as agent from './server/agent.mjs';
 import * as skills from './server/skills.mjs';
 import { HttpError, MIME_BY_EXT, dirSizeAsync, scrub, isSafeId } from './server/util.mjs';
@@ -25,7 +26,8 @@ const BASE_PORT = Number(argVal('--port') || process.env.PORT || 47700);
 const OPEN = !args.includes('--no-open') && process.env.FKM_NO_OPEN !== '1';
 const DIST = path.join(APP_DIR, 'dist');
 const TOKEN_FILE = path.join(DATA_DIR, '.session-token');
-const TOKEN = (() => { try { const t = fs.readFileSync(TOKEN_FILE, 'utf8').trim(); if (/^[a-f0-9]{48}$/.test(t)) return t; } catch {} const t = crypto.randomBytes(24).toString('hex'); fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(TOKEN_FILE, t); return t; })();
+// A fresh session token on every start (open tabs recover it after the 403 retry); file kept 0600.
+const TOKEN = (() => { const t = crypto.randomBytes(24).toString('hex'); fs.mkdirSync(DATA_DIR, { recursive: true }); try { fs.writeFileSync(TOKEN_FILE, t, { mode: 0o600 }); fs.chmodSync(TOKEN_FILE, 0o600); } catch { /* read-only data folder: the token still works for this run */ } return t; })();
 let PORT = BASE_PORT;
 
 // ---------------------------------------------------------------- helpers
@@ -73,19 +75,35 @@ const CSP = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' bl
 const routes = [];
 const route = (method, pattern, handler) => routes.push({ method, re: new RegExp(`^${pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), handler });
 
-route('GET', '/api/session', () => ({ token: TOKEN, version: VERSION, dataDir: DATA_DIR, ffmpeg: hasFfmpeg(), app: 'fkmpro-canvas' }));
+route('GET', '/api/session', () => ({ token: TOKEN, version: VERSION, dataDir: DATA_DIR, ffmpeg: hasFfmpeg(), app: 'videowise' }));
 route('GET', '/api/catalog', async ({ query }) => getCatalog({ refresh: query.get('refresh') === '1' }));
 route('GET', '/api/balance', async () => ({ guagu: PROVIDERS.guagu.balance ? await PROVIDERS.guagu.balance() : null }));
-// Both balances (credit optimizer). Read server-side with the keys; the browser only gets the amounts.
-route('GET', '/api/balances', async () => {
-  const s = publicSettings().providers;
-  const [guagu, goodapi] = await Promise.all([s.guagu.enabled ? PROVIDERS.guagu.balance().catch(() => null) : null, s.goodapi.enabled && PROVIDERS.goodapi.balance ? PROVIDERS.goodapi.balance().catch(() => null) : null]);
-  return { guagu, goodapi, at: Date.now() };
+// Balances of every active API that exposes one (credit widgets + credit optimizer + settings cards).
+// Read server-side with the keys; the browser only gets the amounts.
+let balancesCache = null; // 15 s: the widgets may refresh often without calling the providers each time
+route('GET', '/api/balances', async ({ query }) => {
+  const force = query?.get?.('refresh') === '1';
+  if (!force && balancesCache && Date.now() - balancesCache.at < 15000) return balancesCache.data;
+  const list = providerList().filter((p) => p.enabled && p.hasBalance);
+  const entries = await Promise.all(list.map(async (p) => {
+    let b = null;
+    try { b = await PROVIDERS[p.name].balance(); } catch { b = null; }
+    return { id: p.name, label: p.label, type: p.type, amount: b && Number.isFinite(Number(b.amount)) ? Number(b.amount) : null, frozen: Number(b?.frozen) || 0, unit: b?.unit || `cr ${p.label}` };
+  }));
+  const legacy = (id) => { const e = entries.find((x) => x.id === id); return e && e.amount != null ? { amount: e.amount, frozen: e.frozen, unit: e.unit } : null; };
+  const data = { guagu: legacy('guagu'), goodapi: legacy('goodapi'), providers: entries, enabled: Object.fromEntries(providerList().map((p) => [p.name, p.enabled])), at: Date.now() };
+  balancesCache = { at: Date.now(), data };
+  return data;
 });
 route('POST', '/api/storage/test', async () => testStorage());
 route('GET', '/api/transport', () => transportStats());
 route('GET', '/api/settings', () => publicSettings());
-route('PUT', '/api/settings', async ({ body }) => { const r = patchSettings(body); invalidateCatalog(); return r; });
+route('PUT', '/api/settings', async ({ body }) => { const r = patchSettings(body); invalidateCatalog(); balancesCache = null; return r; });
+// Free provider quote (Wivy): no job, no charge; returns the exact maximum to confirm before submitting.
+route('POST', '/api/providers/:name/quote', async ({ params, body }) => {
+  if (!isSafeId(params.name)) throw new HttpError(400, 'Fournisseur invalide');
+  return quoteJob(params.name, body || {});
+});
 route('POST', '/api/providers/:name/test', async ({ params }) => {
   const p = PROVIDERS[params.name]; if (!p) throw new HttpError(404, 'Fournisseur inconnu');
   try { const r = await p.test(); invalidateCatalog(); return r; } catch (e) { return { ok: false, message: scrub(e.message) }; }
@@ -166,6 +184,11 @@ route('DELETE', '/api/continuity/:id', ({ params }) => { store.deleteSheet(param
 
 // Video tools: frames, segments, audio, mute, soundtrack, assembly (ffmpeg, local, free). Originals untouched.
 route('POST', '/api/media/derive', async ({ body }) => deriveAsset(body || {}));
+// Préviz 3D (Three.js): the browser streams JPEG frames, ffmpeg encodes a clean H.264 MP4 asset.
+route('POST', '/api/previz/start', ({ body }) => previzStart(body || {}));
+route('POST', '/api/previz/frame/:id', async ({ params, req }) => previzFrame(params.id, await readBody(req, 5 * 1024 * 1024)));
+route('POST', '/api/previz/finish/:id', ({ params }) => previzFinish(params.id));
+route('POST', '/api/previz/cancel/:id', ({ params }) => previzCancel(params.id));
 // In-app agent (chat with tools). The run is streamed (Server-Sent Events); canvas tools are executed by the
 // open editor, which posts their results back; every generation it launches is confirmed by the user.
 route('GET', '/api/agent/info', async () => { const cat = await getCatalog(); const s = publicSettings(); return { models: agent.agentModels(cat), defaultModel: s.agent.modelId, roots: s.agent.roots, confirmGenerations: s.agent.confirmGenerations, mode: s.agent.mode, budget: s.agent.budget, autoMaxSteps: s.agent.autoMaxSteps }; });
@@ -181,6 +204,7 @@ route('POST', '/api/agent/runs/:id/message', ({ params, body }) => agent.postRun
 route('GET', '/api/skills', () => ({ skills: skills.listSkills() }));
 route('GET', '/api/skills/:slug', ({ params }) => skills.getSkill(params.slug));
 route('POST', '/api/skills', ({ body }) => skills.createSkill(body || {}));
+route('POST', '/api/skills/import-zip', async ({ req }) => skills.importSkillsZip(await readBody(req, 20 * 1024 * 1024)));
 route('PATCH', '/api/skills/:slug', ({ params, body }) => skills.updateSkill(params.slug, body || {}));
 route('PUT', '/api/skills/:slug/canvases/:canvasId', ({ params, body }) => { if (!isSafeId(params.canvasId)) throw new HttpError(400, 'Canevas invalide'); return skills.linkSkill(params.slug, params.canvasId, body?.on !== false); });
 route('DELETE', '/api/skills/:slug', ({ params }) => { skills.deleteSkill(params.slug); return { ok: true }; });
@@ -255,9 +279,9 @@ function openBrowser(url) {
   p.on('error', () => console.log(`  Ouvre ${url} dans ton navigateur.`)); // no desktop (server, WSL…): just say where to go
   p.unref();
 }
-// Another FKMPro Canvas on this port working on the SAME data folder?
+// Another Videowise on this port working on the SAME data folder?
 async function alreadyRunning(port, ms = 1500) {
-  try { const r = await fetch(`http://127.0.0.1:${port}/api/session`, { signal: AbortSignal.timeout(ms) }); const j = await r.json(); return j?.app === 'fkmpro-canvas' && path.resolve(String(j.dataDir || '')) === path.resolve(DATA_DIR); } catch { return false; }
+  try { const r = await fetch(`http://127.0.0.1:${port}/api/session`, { signal: AbortSignal.timeout(ms) }); const j = await r.json(); return j?.app === 'videowise' && path.resolve(String(j.dataDir || '')) === path.resolve(DATA_DIR); } catch { return false; }
 }
 // One instance per data folder: two servers writing the same JSON files would overwrite each other.
 const LOCK_FILE = path.join(DATA_DIR, '.lock');
@@ -268,12 +292,12 @@ async function checkLock() {
   if (!alive) return; // stale lock
   for (let i = 0; i < 4 && l.port; i++) { // busy (big save, ffmpeg…): give it time to answer
     if (await alreadyRunning(l.port, 3000)) {
-      console.log(`FKMPro Canvas est déjà ouvert sur ce dossier de données : http://127.0.0.1:${l.port}`);
+      console.log(`Videowise est déjà ouvert sur ce dossier de données : http://127.0.0.1:${l.port}`);
       openBrowser(`http://127.0.0.1:${l.port}`); process.exit(0);
     }
   }
   if (isNodeProcess(l.pid)) { // alive, ours, but not answering: never start a second writer on the same files
-    console.error(`Un autre FKMPro Canvas (processus ${l.pid}) utilise déjà ce dossier de données mais ne répond pas. Ferme sa fenêtre puis relance. Rien n’a été démarré, pour ne pas abîmer tes données.`);
+    console.error(`Un autre Videowise (processus ${l.pid}) utilise déjà ce dossier de données mais ne répond pas. Ferme sa fenêtre puis relance. Rien n’a été démarré, pour ne pas abîmer tes données.`);
     process.exit(1);
   }
 }
@@ -289,7 +313,7 @@ const dropLock = () => { try { if (JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8')
 let attempt = 0;
 server.on('error', async (e) => {
   if (e.code === 'EADDRINUSE' || e.code === 'EACCES') { // port taken, or reserved by Windows (Hyper-V ranges)
-    if (e.code === 'EADDRINUSE' && await alreadyRunning(PORT)) { console.log(`FKMPro Canvas tourne déjà : http://127.0.0.1:${PORT}`); openBrowser(`http://127.0.0.1:${PORT}`); process.exit(0); }
+    if (e.code === 'EADDRINUSE' && await alreadyRunning(PORT)) { console.log(`Videowise tourne déjà : http://127.0.0.1:${PORT}`); openBrowser(`http://127.0.0.1:${PORT}`); process.exit(0); }
     if (++attempt <= 10) { PORT += 1; return server.listen(PORT, '127.0.0.1'); }
   }
   console.error('Démarrage impossible :', e.message); process.exit(1);
@@ -297,7 +321,7 @@ server.on('error', async (e) => {
 server.on('listening', () => {
   const url = `http://127.0.0.1:${PORT}`;
   writeLock();
-  console.log(`\n  FKMPro Canvas ${VERSION} — ${url}\n  Données : ${DATA_DIR}\n  (Ferme cette fenêtre pour arrêter l'application.)\n`);
+  console.log(`\n  Videowise ${VERSION} — ${url}\n  Données : ${DATA_DIR}\n  (Ferme cette fenêtre pour arrêter l'application.)\n`);
   resumeJobs();
   setTimeout(() => sweepTransport({ activeJobIds: listJobs({ status: 'active' }).map((j) => j.id) }).catch(() => {}), 20000);
   getCatalog().then((c) => console.log(`  Modèles : ${c.image.length} image · ${c.video.length} vidéo · ${c.text.length} texte`)).catch(() => {});

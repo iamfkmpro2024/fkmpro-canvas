@@ -1,4 +1,4 @@
-// Shared helpers for the FKMPro Canvas local server (no external dependencies).
+// Shared helpers for the Videowise local server (no external dependencies).
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -131,7 +131,7 @@ export function writeJsonAtomic(file, data) { writeTextAtomic(file, JSON.stringi
 export function writeTextAtomic(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-  const fd = fs.openSync(tmp, 'w');
+  const fd = fs.openSync(tmp, 'w', 0o600); // new data files (settings, keys, canvases) stay private to the user
   try { fs.writeSync(fd, text); fs.fsyncSync(fd); } finally { fs.closeSync(fd); } // on disk before the rename (power cut)
   for (let i = 0; ; i++) { // Windows: antivirus / indexer may hold the target for a moment
     try { fs.renameSync(tmp, file); return; } catch (e) { if (i >= 5) { try { fs.unlinkSync(tmp); } catch {} throw e; } const t = Date.now() + 40 * (i + 1); while (Date.now() < t) { /* spin */ } }

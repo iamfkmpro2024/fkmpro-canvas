@@ -21,7 +21,7 @@ function defaults() {
       guagu: { enabled: true, baseUrl: 'https://chen.guagu.cc', key: { file: '', key: '' } },
       demo: { enabled: true },
     },
-    defaults: { image: 'goodapi:gpt-image-2.6', video: 'goodapi:seedance-2.5-720p', text: 'goodapi:gpt-5.6-terra' },
+    defaults: { image: 'goodapi:gpt-image-2.6', video: 'goodapi:seedance-2.5-720p', text: 'goodapi:gpt-5.6-terra', audio: '' },
     // Private S3-compatible bucket (Cloudflare R2, AWS S3, Backblaze B2, MinIO…) used ONLY to hand reference files
     // to providers that demand HTTPS links (GoodAPI video). Off until the user configures it: never a public host.
     storage: { enabled: false, endpoint: '', region: 'auto', bucket: '', pathStyle: true, prefix: 'fkm-refs/', expiresMinutes: 360, deleteAfter: true, accessKeyId: { file: '', key: '' }, secretAccessKey: { file: '', key: '' } },
@@ -33,7 +33,9 @@ function defaults() {
     agent: { modelId: 'goodapi:gpt-5.6-terra', roots: [], mode: 'auto', budget: 5, autoMaxSteps: 150, confirmGenerations: true, maxSteps: 16, userName: '', about: '' },
     place: '',
     confirmAbove: 1, // ask before a generation estimated at >= this many credits
-    concurrency: { image: 3, video: 2, text: 3 },
+    concurrency: { image: 3, video: 2, text: 3, audio: 2 },
+    // User-added APIs (cards): each one is an instance of a supported protocol with its own address and keys.
+    customProviders: [], // [{ id: 'api_…', type: 'goodapi' | 'guagu', label, enabled, baseUrl, keys: {image,text,video} | key }]
   };
 }
 
@@ -66,7 +68,9 @@ export function parseCredentials(raw) {
 const keyCache = new Map();
 // spec = { file, key } -> { key, url } or null
 export function resolveKey(spec, envName) {
-  if (envName && process.env[envName]) { registerSecret(process.env[envName]); return { key: process.env[envName], url: null }; }
+  for (const name of Array.isArray(envName) ? envName : envName ? [envName] : []) {
+    if (name && process.env[name]) { registerSecret(process.env[name]); return { key: process.env[name], url: null }; }
+  }
   if (!spec) return null;
   if (spec.key && spec.key.trim()) { registerSecret(spec.key.trim()); return { key: spec.key.trim(), url: null }; }
   if (!spec.file) return null;
@@ -115,6 +119,14 @@ export function publicSettings() {
       guagu: { enabled: !!s.providers.guagu.enabled, baseUrl: s.providers.guagu.baseUrl, key: keyInfo(s.providers.guagu.key, 'FKM_GUAGU_KEY') },
       demo: { enabled: !!s.providers.demo.enabled },
     },
+    customProviders: (Array.isArray(s.customProviders) ? s.customProviders : []).map((p) => {
+      const type = p.type === 'guagu' || p.type === 'zhiying' || p.type === 'wivy' || p.type === 'upup' ? p.type : 'goodapi';
+      const base = { id: p.id, type, label: p.label || (type === 'guagu' ? 'Guagu' : type === 'zhiying' ? 'Zhiying' : type === 'wivy' ? 'Wivy' : type === 'upup' ? 'UpUp' : 'GoodAPI'), enabled: !!p.enabled, baseUrl: p.baseUrl || '' };
+      const env = type === 'wivy' ? 'WIVY_API_KEY' : type === 'upup' ? ['UPWOW_API_KEY', 'UPWOW_KEY'] : undefined;
+      return type !== 'goodapi'
+        ? { ...base, key: keyInfo(p.key, env) }
+        : { ...base, keys: { image: keyInfo(p.keys?.image), text: keyInfo(p.keys?.text), video: keyInfo(p.keys?.video) } };
+    }),
     agent: (() => {
       const a = s.agent || {};
       const home = os.homedir();
@@ -156,6 +168,39 @@ export function patchSettings(p) {
     setKey(s.providers.guagu.key, gu.key);
   }
   if (p?.providers?.demo?.enabled !== undefined) s.providers.demo.enabled = !!p.providers.demo.enabled;
+  if (p?.customProviders !== undefined) {
+    if (!Array.isArray(p.customProviders)) throw new HttpError(400, 'Liste d’API invalide.');
+    if (p.customProviders.length > 20) throw new HttpError(400, '20 API personnalisées au maximum.');
+    const current = Array.isArray(s.customProviders) ? s.customProviders : [];
+    const seen = new Set(); const out = [];
+    for (const raw of p.customProviders) {
+      if (!raw || typeof raw !== 'object') continue;
+      const id = String(raw.id || '');
+      if (!/^api_[a-z0-9]{6,24}$/.test(id) || id === 'goodapi' || id === 'guagu' || id === 'demo' || seen.has(id)) throw new HttpError(400, 'Identifiant d’API invalide.');
+      seen.add(id);
+      const prev = current.find((x) => x.id === id);
+      const type = raw.type === 'guagu' || raw.type === 'zhiying' || raw.type === 'wivy' || raw.type === 'upup' ? raw.type : 'goodapi';
+      const label = (str(raw.label, 60) || '').replace(/[\u0000-\u001f<>]/g, '') || (type === 'guagu' ? 'Guagu' : type === 'zhiying' ? 'Zhiying' : type === 'wivy' ? 'Wivy' : type === 'upup' ? 'UpUp' : 'GoodAPI');
+      let baseUrl = str(raw.baseUrl) || '';
+      if (!baseUrl) throw new HttpError(400, `Adresse manquante pour « ${label} » (ex. https://api.exemple.com).`);
+      let u; try { u = new URL(baseUrl); } catch { throw new HttpError(400, `Adresse invalide pour « ${label} » (ex. https://api.exemple.com).`); }
+      if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) throw new HttpError(400, `Adresse invalide pour « ${label} » : adresse http(s) sans identifiants.`);
+      baseUrl = baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '');
+      const cloneKey = (k) => ({ file: k?.file || '', key: k?.key || '' });
+      const entry = { id, type, label, enabled: raw.enabled !== false, baseUrl };
+      if (type === 'goodapi') {
+        const prevKeys = prev?.type === 'goodapi' ? prev.keys : (prev?.key ? { image: prev.key } : null); // switching protocol keeps the key
+        entry.keys = { image: cloneKey(prevKeys?.image), text: cloneKey(prevKeys?.text), video: cloneKey(prevKeys?.video) };
+        for (const k of ['image', 'text', 'video']) setKey(entry.keys[k], raw.keys?.[k]);
+      } else {
+        const prevKey = prev?.type === 'goodapi' ? (prev.keys?.image || prev.keys?.video || prev.keys?.text) : prev?.key; // switching protocol keeps the key
+        entry.key = cloneKey(prevKey);
+        setKey(entry.key, raw.key);
+      }
+      out.push(entry);
+    }
+    s.customProviders = out;
+  }
   const ag = p?.agent;
   if (ag && typeof ag === 'object') {
     s.agent = { ...defaults().agent, ...(s.agent || {}) };
@@ -197,9 +242,9 @@ export function patchSettings(p) {
     if (st.deleteAfter !== undefined) s.storage.deleteAfter = !!st.deleteAfter;
     setKey(s.storage.accessKeyId, st.accessKeyId); setKey(s.storage.secretAccessKey, st.secretAccessKey);
   }
-  if (p?.defaults) for (const k of ['image', 'video', 'text']) if (str(p.defaults[k], 120)) s.defaults[k] = str(p.defaults[k], 120);
+  if (p?.defaults) for (const k of ['image', 'video', 'text', 'audio']) if (str(p.defaults[k], 120)) s.defaults[k] = str(p.defaults[k], 120);
   if (p?.confirmAbove !== undefined && Number.isFinite(Number(p.confirmAbove))) s.confirmAbove = Math.max(0, Number(p.confirmAbove));
-  if (p?.concurrency) for (const k of ['image', 'video', 'text']) { const n = Number(p.concurrency[k]); if (Number.isInteger(n) && n >= 1 && n <= 8) s.concurrency[k] = n; }
+  if (p?.concurrency) for (const k of ['image', 'video', 'text', 'audio']) { const n = Number(p.concurrency[k]); if (Number.isInteger(n) && n >= 1 && n <= 8) s.concurrency[k] = n; }
   saveSettings(s);
   return publicSettings();
 }

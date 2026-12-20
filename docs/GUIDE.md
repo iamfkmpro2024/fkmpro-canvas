@@ -89,7 +89,7 @@ Un **skill** est une procédure que tu écris une fois : un titre, un tag, une p
 - **Épingler** un skill à un canevas : il y est actif sans être tagué (un « skill de projet »).
 - L’agent peut activer de lui-même un skill qui correspond à ta demande, et en écrire un nouveau quand tu le demandes (tu relis et tu confirmes).
 - **Modèles prêts** : « Pub TikTok 30 s », « Rendu archi → photo réelle », « Série avec personnages récurrents ».
-- **Importer / exporter** des fichiers `.md`, y compris les `SKILL.md` de Claude (seuls les outils de l’agent de l’application sont disponibles).
+- **Importer / exporter** des fichiers `.md` ou des archives `.zip` (un dossier de skill avec son `SKILL.md`, à la manière de Claude ; les fichiers annexes du ZIP sont ignorés) ; l’export se fait en `.md`. Seuls les outils de l’agent de l’application sont disponibles.
 - Les skills sont des fichiers `data/skills/<nom>.md` ; une version supprimée ou remplacée est gardée dans `data/skills/corbeille`.
 
 ## 8. Coûts

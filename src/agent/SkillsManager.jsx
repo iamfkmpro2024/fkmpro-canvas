@@ -1,4 +1,4 @@
-// Skills of the agent: list, create, edit, import (.md / SKILL.md), export, pin to the open canvas.
+// Skills of the agent: list, create, edit, import (.md / SKILL.md / .zip), export, pin to the open canvas.
 import { useEffect, useMemo, useState } from 'react';
 import { ScrollText, Plus, Upload, Download, Trash2, Pencil, Search, Pin, PinOff, ArrowLeft, Sparkles, X } from 'lucide-react';
 import { API } from '../api.js';
@@ -79,6 +79,17 @@ export default function SkillsManager({ open, onClose, skills, reload, canvas, o
   const pickFiles = useFilePicker(async (files) => {
     const drafts = []; const used = new Set(taken);
     for (const f of files) {
+      if (/\.zip$/i.test(f.name) || /zip/i.test(f.type || '')) {
+        if (f.size > SKILL_LIMITS.zip) { toast(`« ${f.name} » : trop gros (20 Mo max).`, 'error'); continue; }
+        try {
+          const res = await API.importSkillsZip(f);
+          for (const s of res.skills || []) {
+            const slug = freeSlug(s.slug || 'skill-importe', used); used.add(slug);
+            drafts.push({ ...s, slug, name: s.path || f.name });
+          }
+        } catch (e) { toast(`« ${f.name} » : ${e.message}`, 'error'); }
+        continue;
+      }
       if (f.size > SKILL_LIMITS.file) { toast(`« ${f.name} » : trop gros pour un skill (400 Ko max).`, 'error'); continue; }
       const p = parseSkillFile(await f.text(), f.name);
       const slug = freeSlug(p.slug || slugify(f.name.replace(/\.[a-z]+$/i, '')) || 'skill-importe', used); used.add(slug);
@@ -90,7 +101,9 @@ export default function SkillsManager({ open, onClose, skills, reload, canvas, o
     for (const d of drafts) { try { await API.createSkill(d); ok++; } catch (e) { bad.push(`${d.name} : ${e.message}`); } }
     await reload();
     toast(`${ok} skill${ok > 1 ? 's' : ''} importé${ok > 1 ? 's' : ''}${bad.length ? ` — ${bad.length} refusé${bad.length > 1 ? 's' : ''} : ${bad.join(' · ')}` : ''}.`, bad.length ? 'error' : 'success');
-  }, '.md,.markdown,.txt,text/markdown,text/plain', true);
+    const notes = [...new Set(drafts.flatMap((d) => d.warnings || []))];
+    if (notes.length && !bad.length) toast(notes[0], 'info');
+  }, '.md,.markdown,.txt,.zip,text/markdown,text/plain,application/zip,application/x-zip-compressed', true);
 
   const d = draft;
   const check = d ? checkSkill(d) : null;
@@ -101,11 +114,11 @@ export default function SkillsManager({ open, onClose, skills, reload, canvas, o
         <div className="skills-list">
           <div className="row gap8 skills-bar">
             <div className="skills-search"><Search size={14} /><input className="input wide" placeholder="Chercher un skill" value={q} onChange={(e) => setQ(e.target.value)} /></div>
-            <button type="button" className="btn small" onClick={pickFiles} title="Importer des fichiers .md (dont les SKILL.md de Claude)"><Upload size={14} />Importer</button>
+            <button type="button" className="btn small" onClick={pickFiles} title="Importer des fichiers .md ou .zip (dont les SKILL.md de Claude)"><Upload size={14} />Importer</button>
             <button type="button" className="btn small primary" onClick={() => newDraft()}><Plus size={14} />Nouveau skill</button>
           </div>
           {canvasId && <div className="muted tiny skills-hint"><Pin size={11} /> Épingle un skill au canevas « {canvas.name()} » : il y sera actif sans le taguer.</div>}
-          {!skills.length && <div className="skills-empty"><ScrollText size={26} /><b>Aucun skill pour l’instant.</b><span className="muted">Crée le tien, importe un fichier .md ou pars d’un modèle ci-dessous.</span></div>}
+          {!skills.length && <div className="skills-empty"><ScrollText size={26} /><b>Aucun skill pour l’instant.</b><span className="muted">Crée le tien, importe un fichier .md ou .zip ou pars d’un modèle ci-dessous.</span></div>}
           {list.map((k) => {
             const pinned = !!canvasId && k.canvases.includes(canvasId);
             const others = k.canvases.filter((c) => c !== canvasId).length;
@@ -136,7 +149,7 @@ export default function SkillsManager({ open, onClose, skills, reload, canvas, o
               </div>
             ))}
           </div>
-          <div className="faint tiny skills-foot">Fichiers : data/skills (un .md par skill, modifiable dans un éditeur de texte). Les SKILL.md de Claude s’importent aussi, mais seuls les outils de l’agent de l’application sont disponibles.</div>
+          <div className="faint tiny skills-foot">Fichiers : data/skills (un .md par skill, modifiable dans un éditeur de texte). Les SKILL.md de Claude et les archives .zip (dossier d’un skill) s’importent aussi — seuls les fichiers .md sont gardés — mais seuls les outils de l’agent de l’application sont disponibles.</div>
         </div>
       ) : (
         <div className="skill-edit">

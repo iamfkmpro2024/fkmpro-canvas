@@ -5,7 +5,7 @@
 // Modes: « Autonome » (default) carries a request through from start to finish within a budget per request — the
 // user may write to it while it works; « Pas à pas » asks before every generation.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bot, X, Send, Square, Plus, History, Trash2, Wrench, CheckCircle2, XCircle, Loader2, Sparkles, FolderOpen, Coins, ChevronDown, Pencil, ScrollText, Paperclip, Pin, Image as ImageIcon, Film, Music, FileText, FileType2, AlertTriangle, Zap, ListChecks, Info, Clock } from 'lucide-react';
+import { Bot, X, Send, Square, Plus, History, Trash2, Wrench, CheckCircle2, XCircle, Loader2, Sparkles, FolderOpen, Coins, ChevronDown, Pencil, ScrollText, Paperclip, Pin, Image as ImageIcon, Film, Music, FileText, FileType2, AlertTriangle, Zap, ListChecks, Info, Clock, PanelRightClose } from 'lucide-react';
 import { API, streamPost } from '../api.js';
 import { useApp, setState, getState, toast, confirmDialog, prefs } from '../store.js';
 import { go } from '../router.js';
@@ -108,6 +108,7 @@ export default function AgentPanel() {
   const [info, setInfo] = useState(null);
   const [modelId, setModelId] = useState(prefs.get('agent.model', null));
   const [convs, setConvs] = useState([]);
+  const [convsLoaded, setConvsLoaded] = useState(false);
   const [convId, setConvId] = useState(null);
   const [items, setItems] = useState([]);
   const [text, setText] = useState('');
@@ -126,6 +127,8 @@ export default function AgentPanel() {
   const [modeOpen, setModeOpen] = useState(false); const modeBtn = useRef(null);
   const [budgetDraft, setBudgetDraft] = useState('');
   const convRef = useRef(null); convRef.current = convId;
+  const convCanvasRef = useRef(null); // canvas the active conversation belongs to
+  const canvasHandledRef = useRef(undefined); // last canvas id whose history was restored
   const queued = useRef([]); // written as the agent finished: sent again as a new request (or put back)
   const pendingNotes = useRef([]); // written during the run, posted, not read yet by the agent
   const toolCtrls = useRef(new Map()); // actions in progress: aborted when the run stops or the server gives up
@@ -134,7 +137,7 @@ export default function AgentPanel() {
   const scroller = useRef(null); const ta = useRef(null);
   useEffect(() => onCanvasChange(() => setTick((t) => t + 1)), []);
   useEffect(() => { if (open && !info) API.agentInfo().then(setInfo).catch(() => setInfo({ models: [], roots: [] })); }, [open, info, catalog]);
-  const loadConvs = useCallback(() => API.agentConversations().then(setConvs).catch(() => {}), []);
+  const loadConvs = useCallback(() => API.agentConversations().then((list) => { setConvs(Array.isArray(list) ? list : []); setConvsLoaded(true); }).catch(() => setConvsLoaded(true)), []);
   const loadSkills = useCallback(() => API.skills().then((r) => setSkills(r.skills || [])).catch(() => {}), []);
   useEffect(() => { if (open) { loadConvs(); loadSkills(); } }, [open, loadConvs, loadSkills]);
   useEffect(() => { scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: 'smooth' }); }, [items]);
@@ -308,9 +311,11 @@ export default function AgentPanel() {
     sendingNow.current = true;
     setRun({ ctrl });
     const c = openCanvas();
+    const sendCanvasId = c?.canvasId || null;
+    if (sendCanvasId) canvasHandledRef.current = sendCanvasId;
     try {
       await streamPost('/api/agent/runs', { conversationId: convRef.current, message, modelId: model.id, canvasId: c?.canvasId, canvasName: c?.name?.(), selection: c?.selection?.() || [], attachments: sentAtts.map((a) => a.payload) }, (name, d) => {
-        if (name === 'start') { state.runId = d.runId; setConvId(d.conversationId); setRun({ ctrl, runId: d.runId }); setTagged((d.skills || []).filter((k) => k.why === 'tag').map((k) => k.slug)); setRunInfo({ mode: d.mode, step: 0, budget: d.budget }); }
+        if (name === 'start') { state.runId = d.runId; setConvId(d.conversationId); convCanvasRef.current = sendCanvasId; setRun({ ctrl, runId: d.runId }); setTagged((d.skills || []).filter((k) => k.why === 'tag').map((k) => k.slug)); setRunInfo({ mode: d.mode, step: 0, budget: d.budget }); }
         else if (name === 'thinking') setRunInfo((r) => ({ ...(r || {}), step: d.step }));
         else if (name === 'budget') setRunInfo((r) => ({ ...(r || {}), budget: d }));
         else if (name === 'note') { // read by the agent
@@ -357,10 +362,16 @@ export default function AgentPanel() {
     try {
       const c = await API.agentConversation(id);
       setConvId(id); setItems(toItems(c.messages)); setUsage(c.cost ? { total: c.cost } : null); setTagged(c.skills || []); setRunInfo(null);
+      convCanvasRef.current = c.canvasId || null;
       if (c.modelId && models.some((m) => m.id === c.modelId)) setModelId(c.modelId);
     } catch (e) { toast(e.message, 'error'); }
   };
-  const newConv = () => { if (run) return; setConvId(null); setItems([]); setUsage(null); setTagged([]); setRunInfo(null); setTimeout(() => ta.current?.focus(), 50); };
+  const newConv = () => {
+    if (run) return;
+    setConvId(null); setItems([]); setUsage(null); setTagged([]); setRunInfo(null); convCanvasRef.current = null;
+    canvasHandledRef.current = (openCanvas()?.canvasId) || null;
+    setTimeout(() => ta.current?.focus(), 50);
+  };
   const delConv = async (id) => {
     if (!(await confirmDialog({ title: 'Supprimer la conversation', message: 'Cette conversation sera effacée (les nœuds et fichiers créés restent).', confirmLabel: 'Supprimer', danger: true }))) return;
     await API.deleteAgentConversation(id).catch(() => {}); if (id === convId) newConv(); loadConvs();
@@ -387,7 +398,32 @@ export default function AgentPanel() {
     requestAnimationFrame(() => { ta.current?.focus(); ta.current?.setSelectionRange(p, p); });
   };
 
-  if (!open) return null;
+  // Each canvas keeps its own chat history: when the open canvas changes, load that canvas's most
+  // recent conversation (or start clean if it has none yet). Never switches while a run is active.
+  const canvasId = canvas?.canvasId || null;
+  useEffect(() => { loadConvs(); }, [loadConvs, canvasId]);
+  useEffect(() => {
+    if (!canvasId) { canvasHandledRef.current = null; return; }
+    if (!convsLoaded || run) return;
+    if (canvasHandledRef.current === canvasId) return;
+    canvasHandledRef.current = canvasId;
+    const activeMeta = convs.find((c) => c.id === convId);
+    const activeCanvas = activeMeta ? activeMeta.canvasId : convCanvasRef.current;
+    if (convId && activeCanvas === canvasId) return;
+    const match = convs.find((c) => c.canvasId === canvasId);
+    if (match) openConv(match.id);
+    else if (convId && activeCanvas && activeCanvas !== canvasId) {
+      setConvId(null); setItems([]); setUsage(null); setTagged([]); setRunInfo(null); setHistOpen(false); convCanvasRef.current = null;
+    }
+  }, [canvasId, convs, convsLoaded, run, convId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  if (!open) return (
+    <button type="button" className={cx('agent-fab', run && 'busy')} onClick={() => setState({ agentOpen: true })}
+      aria-label={run ? 'Rouvrir l’agent (travail en cours)' : 'Rouvrir l’agent'} title={run ? 'Agent — travail en cours · cliquer pour rouvrir le chat' : 'Ouvrir l’agent — le chat et son historique sont conservés'}>
+      <Bot size={21} />
+      {run && <span className="agent-fab-badge"><Loader2 size={10} className="spin" /></span>}
+    </button>
+  );
   const sel = canvas?.selection?.() || [];
   const activeChips = [...tagged.map((slug) => ({ slug, title: titleOf(slug), why: 'tag' })), ...pinned.map((k) => ({ slug: k.slug, title: k.title, why: 'projet' }))];
   return (
@@ -402,7 +438,7 @@ export default function AgentPanel() {
         <button type="button" className="icon-btn small" onClick={() => setSkillsOpen(true)} aria-label="Skills" title="Skills : tes procédures réutilisables (/nom)"><ScrollText size={16} /></button>
         <button ref={histBtn} type="button" className="icon-btn small" onClick={() => setHistOpen((o) => !o)} aria-label="Conversations" title="Conversations"><History size={16} /></button>
         <button type="button" className="icon-btn small" onClick={newConv} aria-label="Nouvelle conversation" title="Nouvelle conversation" disabled={!!run}><Plus size={16} /></button>
-        <button type="button" className="icon-btn small" onClick={() => setState({ agentOpen: false })} aria-label="Fermer" title="Fermer (A)"><X size={16} /></button>
+        <button type="button" className="icon-btn small" onClick={() => setState({ agentOpen: false })} aria-label="Réduire l’agent" title="Réduire en icône — le chat continue en arrière-plan (A)"><PanelRightClose size={16} /></button>
       </div>
       <Popover open={modelOpen} onClose={() => setModelOpen(false)} anchor={modelBtn} placement="bottom" className="menu agent-models">
         <div className="menu-title">Modèle de l’agent (jeton texte GoodAPI)</div>

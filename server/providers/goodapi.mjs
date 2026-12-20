@@ -5,14 +5,18 @@ import { goodapiImageCaps, goodapiVideoCaps, sizeFor, classicSize, videoSize, pr
 import { goodapiVideoRefCaps } from '../refcaps.mjs';
 
 const ENV = { image: 'FKM_GOODAPI_IMAGE_KEY', text: 'FKM_GOODAPI_TEXT_KEY', video: 'FKM_GOODAPI_VIDEO_KEY' };
-const base = () => (getSettings().providers.goodapi.baseUrl || 'https://api.goodapi.click').replace(/\/+$/, '').replace(/\/v1$/, '');
-function creds(role) {
-  const c = resolveKey(getSettings().providers.goodapi.keys[role], ENV[role]);
-  if (!c?.key) throw new ProviderError(`Clé GoodAPI « ${role} » introuvable — renseigne-la dans Paramètres.`);
-  return c.key;
-}
 export const kindOf = (id) => (/^(gpt-image|chatgpt-image|dall-e|gemini.*image|gemini-nano-banana|nano-banana|seedream|novelai|muse-image|flux|imagen|midjourney|mj)/i.test(id) ? 'image'
   : /^(seedance|veo|omni-flash|happywan|wan\d|kling|hailuo|sora|vidu|runway|pixverse)/i.test(id) ? 'video' : 'text');
+
+// One gateway instance = one API entry (built-in GoodAPI, or a user-added Gateway-compatible API).
+export function createGoodapiProvider(getConf, { name = 'goodapi', label = 'GoodAPI', type = 'goodapi', env = ENV, defaultBase = 'https://api.goodapi.click' } = {}) {
+const conf = () => getConf() || {};
+const base = () => String(conf().baseUrl || defaultBase).replace(/\/+$/, '').replace(/\/v1$/, '');
+function creds(role) {
+  const c = resolveKey(conf().keys?.[role], env?.[role]);
+  if (!c?.key) throw new ProviderError(`Clé ${label} « ${role} » introuvable — renseigne-la dans Paramètres.`);
+  return c.key;
+}
 
 async function request(role, path, init = {}, { timeoutMs = 120000, signal, binary = false, keyRole } = {}) {
   const key = creds(keyRole || role);
@@ -34,7 +38,7 @@ function failure(res) {
   try { const j = JSON.parse(res.text); msg = j?.error?.message || j?.message || (typeof j?.error === 'string' ? j.error : msg); } catch { /* raw */ }
   const s = res.status;
   const retryable = s === 429 || s === 503 || (s === 502 && /upstream_file_upload_limit|busy|繁忙/i.test(msg));
-  return new ProviderError(`GoodAPI ${s} : ${scrub(msg) || 'erreur'}`, { status: s, retryable, retryAfter: res.retryAfter });
+  return new ProviderError(`${label} ${s} : ${scrub(msg) || 'erreur'}`, { status: s, retryable, retryAfter: res.retryAfter });
 }
 const parse = (res) => { try { return JSON.parse(res.text); } catch { throw new ProviderError(`Réponse illisible : ${scrub(res.text.slice(0, 160))}`, { status: res.status }); } };
 
@@ -74,10 +78,10 @@ async function listModels(role) {
   if (!res.ok) throw failure(res);
   return (parse(res).data || []).map((x) => x.id).filter(Boolean);
 }
-export async function catalog() {
-  const s = getSettings().providers.goodapi;
+async function catalog() {
+  const s = conf();
   const roles = ['image', 'text', 'video'].filter((r) => resolveKey(s.keys[r], ENV[r]));
-  if (!roles.length) return { ok: false, error: 'Aucune clé GoodAPI configurée', models: [] };
+  if (!roles.length) return { ok: false, error: `Aucune clé ${label} configurée`, models: [] };
   const lists = {}; const errors = [];
   await Promise.all(roles.map(async (r) => { try { lists[r] = await listModels(r); } catch (e) { errors.push(`${r} : ${e.message}`); } }));
   const p = await prices();
@@ -156,7 +160,7 @@ async function imageCall(job, ctx, n, extra, keyRole) {
     throw err;
   }
 }
-export async function image(job, ctx) {
+async function image(job, ctx) {
   const m = ctx.model;
   const caps = m.caps;
   const count = Math.max(1, Math.min(4, Number(job.params.count) || 1));
@@ -167,17 +171,17 @@ export async function image(job, ctx) {
   const results = await Promise.allSettled(Array.from({ length: count }, () => withRetries(ctx, () => imageCall(job, ctx, 1, extra, m.keyRole)).then((imgs) => { done++; ctx.update({ progress: Math.round((done / count) * 100) }); return imgs; })));
   const out = results.filter((r) => r.status === 'fulfilled').flatMap((r) => r.value).slice(0, count);
   const lost = results.filter((r) => r.status === 'rejected').map((r) => r.reason);
-  if (out.length && out.length < count) ctx.update({ partial: `${out.length} image${out.length > 1 ? 's' : ''} sur ${count} : ${lost.length} n’a pas abouti (${scrub(lost[0]?.message || 'erreur')})${lost.some((e) => e?.ambiguous || e?.status >= 500) ? ' — elle a peut-être été facturée : vérifie ton historique GoodAPI avant de relancer' : ''}.` });
+  if (out.length && out.length < count) ctx.update({ partial: `${out.length} image${out.length > 1 ? 's' : ''} sur ${count} : ${lost.length} n’a pas abouti (${scrub(lost[0]?.message || 'erreur')})${lost.some((e) => e?.ambiguous || e?.status >= 500) ? ' — elle a peut-être été facturée : vérifie ton historique ${label} avant de relancer' : ''}.` });
   if (!out.length) {
     const e = results.find((r) => r.status === 'rejected').reason;
-    if (e?.ambiguous) throw new ProviderError(`Connexion coupée pendant la génération (${e.message}). GoodAPI a peut-être produit et facturé l’image : vérifie ton historique GoodAPI avant de relancer.`);
+    if (e?.ambiguous) throw new ProviderError(`Connexion coupée pendant la génération (${e.message}). ${label} a peut-être produit et facturé l’image : vérifie ton historique ${label} avant de relancer.`);
     throw e;
   }
   return out;
 }
 
 // ---------------------------------------------------------------------- text
-export async function text(job, ctx) {
+async function text(job, ctx) {
   const m = ctx.model;
   const images = ctx.refs.filter((r) => r.kind === 'image').slice(0, 6);
   const user = images.length && m.caps?.vision
@@ -200,7 +204,7 @@ export async function text(job, ctx) {
   try {
     return await withRetries(ctx, call, { attempts: 3, first: 10 });
   } catch (e) {
-    if (e?.ambiguous && /délai/.test(e.message)) throw new ProviderError(`${m.label} n’a pas répondu en 5 min (GoodAPI lent ou surchargé). Relance, ou choisis un modèle texte plus rapide.`);
+    if (e?.ambiguous && /délai/.test(e.message)) throw new ProviderError(`${m.label} n’a pas répondu en 5 min (${label} lent ou surchargé). Relance, ou choisis un modèle texte plus rapide.`);
     throw e;
   }
 }
@@ -222,7 +226,7 @@ function parseStatus(j) {
 let quotaUnit = { at: 0, v: 500000 };
 const AMBIGUOUS_WAIT_MS = Number(process.env.FKM_AMBIGUOUS_WAIT_MS) || 8000;
 const AMBIGUOUS_WATCH_MS = Number(process.env.FKM_AMBIGUOUS_WATCH_MS) || 240000; // the gateway may still be handling the request after our own timeout
-export async function perCredit() {
+async function perCredit() {
   if (Date.now() - quotaUnit.at < 6 * 3600e3) return quotaUnit.v;
   try { const j = await (await fetch(base() + '/api/status', { signal: AbortSignal.timeout(15000) })).json(); const v = Number(j?.data?.quota_per_unit); quotaUnit = { at: Date.now(), v: v > 0 ? v : 500000 }; } catch { quotaUnit = { at: Date.now() - 6 * 3600e3 + 300e3, v: quotaUnit.v }; }
   return quotaUnit.v;
@@ -232,27 +236,53 @@ async function tokenUsage(role = 'video') {
   if (!res.ok) throw failure(res);
   return parse(res)?.data || null;
 }
-export async function usedQuota(role = 'video') { const d = await tokenUsage(role); return Number(d?.total_used); }
+async function usedQuota(role = 'video') { const d = await tokenUsage(role); return Number(d?.total_used); }
 async function ambiguousVerdict(head, before, role, ctx) {
-  if (!Number.isFinite(before)) return `${head} La tâche a peut-être été créée et facturée chez GoodAPI : vérifie ton historique GoodAPI avant de relancer.`;
+  if (!Number.isFinite(before)) return `${head} La tâche a peut-être été créée et facturée chez ${label} : vérifie ton historique ${label} avant de relancer.`;
   try {
     const t0 = Date.now();
     for (let wait = AMBIGUOUS_WAIT_MS; ; wait = Math.max(AMBIGUOUS_WAIT_MS, Math.min(20000, AMBIGUOUS_WATCH_MS / 10))) {
       await sleep(wait, ctx.signal); // let the gateway record the debit, if any
       const spent = ((await usedQuota(role)) - before) / (await perCredit());
-      if (spent > 0.005) return `${head} GoodAPI a débité ${Math.round(spent * 1000) / 1000} cr pendant l’envoi : la vidéo a sans doute été créée. Ne relance pas ; récupère-la depuis l’historique GoodAPI.`;
+      if (spent > 0.005) return `${head} ${label} a débité ${Math.round(spent * 1000) / 1000} cr pendant l’envoi : la vidéo a sans doute été créée. Ne relance pas ; récupère-la depuis l’historique ${label}.`;
       if (Date.now() - t0 >= AMBIGUOUS_WATCH_MS) break;
-      ctx.update({ statusText: `Réponse perdue : surveillance du débit chez GoodAPI (${Math.round((Date.now() - t0) / 1000)} s)…` });
+      ctx.update({ statusText: `Réponse perdue : surveillance du débit chez ${label} (${Math.round((Date.now() - t0) / 1000)} s)…` });
     }
-    return `${head} Aucun débit constaté chez GoodAPI pendant ${Math.max(1, Math.round(AMBIGUOUS_WATCH_MS / 60000))} min : la tâche n’a probablement pas été créée. Par prudence, regarde ton historique GoodAPI avant de relancer.`;
-  } catch { return `${head} Vérification du débit impossible : consulte ton historique GoodAPI avant de relancer.`; }
+    return `${head} Aucun débit constaté chez ${label} pendant ${Math.max(1, Math.round(AMBIGUOUS_WATCH_MS / 60000))} min : la tâche n’a probablement pas été créée. Par prudence, regarde ton historique ${label} avant de relancer.`;
+  } catch { return `${head} Vérification du débit impossible : consulte ton historique ${label} avant de relancer.`; }
 }
 // Account balance (credits) for the credit optimizer: the account's available quota, read with the video key.
-export async function balance() {
-  try { const d = await tokenUsage('video'); const unit = await perCredit(); const v = Number(d?.user_quota?.total_available); return Number.isFinite(v) ? { amount: Math.round((v / unit) * 100) / 100, unit: 'cr GoodAPI' } : null; } catch { return null; }
+// Any key configured (GoodAPI usually has one per usage; other gateways may have a single key).
+const availableRole = () => ['video', 'image', 'text'].find((r) => { try { return !!resolveKey(conf().keys?.[r], env?.[r])?.key; } catch { return false; } }) || null;
+// Some gateways (e.g. Zhiying AI) expose their balance on GET /v1/usage (balance_points) instead of GoodAPI's
+// /api/usage/token/ + /api/status. Read whichever answers; the GoodAPI path is tried first.
+async function usageBalance() {
+  const role = availableRole(); if (!role) return null;
+  const res = await request(role, '/v1/usage', {}, { timeoutMs: 20000 });
+  if (!res.ok) return null;
+  let j; try { j = JSON.parse(res.text); } catch { return null; }
+  const pick = (o, depth = 0) => {
+    if (!o || typeof o !== 'object' || depth > 2) return null;
+    for (const k of ['balance_points', 'remaining_points', 'points_balance', 'available_points', 'balance', 'remaining', 'total_available']) {
+      if (o[k] !== undefined && o[k] !== null && Number.isFinite(Number(o[k]))) return Number(o[k]);
+    }
+    return o.data && o.data !== o ? pick(o.data, depth + 1) : null;
+  };
+  const v = pick(j);
+  return v == null ? null : { amount: Math.round(v * 100) / 100, unit: `cr ${label}` };
+}
+async function balance() {
+  const role = availableRole();
+  if (role) {
+    try {
+      const d = await tokenUsage(role); const unit = await perCredit(); const v = Number(d?.user_quota?.total_available);
+      if (Number.isFinite(v) && unit > 0) return { amount: Math.round((v / unit) * 100) / 100, unit: `cr ${label}` };
+    } catch { /* not a GoodAPI usage endpoint: try /v1/usage below */ }
+  }
+  try { return await usageBalance(); } catch { return null; }
 }
 
-export async function video(job, ctx) {
+async function video(job, ctx) {
   const m = ctx.model;
   const caps = m.caps;
   if (!job.remoteId) {
@@ -283,12 +313,12 @@ export async function video(job, ctx) {
       }
       if (!res.ok) {
         const err = failure(res);
-        if (res.status >= 500 && !err.retryable) { ctx.update({ keepRefs: true }); throw new ProviderError(await ambiguousVerdict(`Réponse incomplète de GoodAPI à l’envoi de la vidéo (${err.message}).`, before, m.keyRole, ctx), { status: res.status }); }
+        if (res.status >= 500 && !err.retryable) { ctx.update({ keepRefs: true }); throw new ProviderError(await ambiguousVerdict(`Réponse incomplète de ${label} à l’envoi de la vidéo (${err.message}).`, before, m.keyRole, ctx), { status: res.status }); }
         throw err;
       }
       let j = null; try { j = JSON.parse(res.text); } catch { /* below */ }
       const tid = j && (j.id || j.task_id || j.data?.id || j.data?.task_id);
-      if (!tid) { ctx.update({ keepRefs: true }); throw new ProviderError(await ambiguousVerdict(`Réponse de GoodAPI sans identifiant de tâche (${scrub(res.text.slice(0, 160))}).`, before, m.keyRole, ctx), { status: res.status }); }
+      if (!tid) { ctx.update({ keepRefs: true }); throw new ProviderError(await ambiguousVerdict(`Réponse de ${label} sans identifiant de tâche (${scrub(res.text.slice(0, 160))}).`, before, m.keyRole, ctx), { status: res.status }); }
       return String(tid);
     }, { attempts: 5, first: 30 });
     ctx.update({ remoteId: id, statusText: 'Envoyée — en file chez GoodAPI', progress: 1 }, { persist: true });
@@ -304,14 +334,14 @@ export async function video(job, ctx) {
       st = parseStatus(parse(res)); errors = 0;
     } catch (e) {
       if (ctx.signal?.aborted) throw e;
-      if (++errors >= 30) { ctx.update({ keepRefs: true }); throw new ProviderError(`Suivi impossible (${e.message}). La tâche ${job.remoteId} continue peut-être chez GoodAPI : relance « Vérifier » plus tard.`, { status: e.status }); }
+      if (++errors >= 30) { ctx.update({ keepRefs: true }); throw new ProviderError(`Suivi impossible (${e.message}). La tâche ${job.remoteId} continue peut-être chez ${label} : relance « Vérifier » plus tard.`, { status: e.status }); }
     }
     if (st) {
       if (st.url) urlHint = st.url;
       if (st.state === 'done') { ctx.update({ remoteFinal: true }); break; }
       if (st.state === 'failed') { ctx.update({ remoteFinal: true }); throw new ProviderError(`Vidéo refusée/échouée : ${scrub(st.error)}`); }
       const mins = Math.round((Date.now() - (job.startedAt || started)) / 60000);
-      ctx.update({ progress: st.progress ?? job.progress, statusText: st.state === 'queued' ? `En file chez GoodAPI (${mins} min)` : `Génération ${st.progress ?? '…'} % (${mins} min)` });
+      ctx.update({ progress: st.progress ?? job.progress, statusText: st.state === 'queued' ? `En file chez ${label} (${mins} min)` : `Génération ${st.progress ?? '…'} % (${mins} min)` });
     }
     if (Date.now() - started > 4 * 3600e3) { ctx.update({ keepRefs: true }); throw new ProviderError(`Toujours en cours après 4 h (tâche ${job.remoteId}) : clique « Vérifier » plus tard.`); }
     await sleep(15000, ctx.signal);
@@ -326,18 +356,17 @@ export async function video(job, ctx) {
       throw res.ok ? new ProviderError('Le fichier reçu n’est pas une vidéo') : failure(res);
     } catch (e) {
       if (ctx.signal?.aborted) throw e;
-      if (i >= 4) throw new ProviderError(`La vidéo est prête chez GoodAPI (tâche ${job.remoteId}) mais le téléchargement a échoué : ${e.message}. Clique « Vérifier » plus tard pour la récupérer sans repayer.`, { status: e.status });
+      if (i >= 4) throw new ProviderError(`La vidéo est prête chez ${label} (tâche ${job.remoteId}) mais le téléchargement a échoué : ${e.message}. Clique « Vérifier » plus tard pour la récupérer sans repayer.`, { status: e.status });
       await sleep(8000 * i, ctx.signal);
     }
   }
 }
 
-export async function test() {
+async function test() {
   const r = await catalog();
   const by = (k) => r.models.filter((m) => m.kind === k).length;
   return { ok: r.ok, message: r.ok ? `${by('image')} modèles image · ${by('video')} vidéo · ${by('text')} texte${r.error ? ` (attention : ${r.error})` : ''}` : r.error };
 }
-export default { name: 'goodapi', label: 'GoodAPI', catalog, image, text, video, test, balance };
 
 // -------------------------------------------------------------------- agent chat (tools, streaming)
 // OpenAI-compatible chat with function calling, streamed: text deltas go to onDelta, tool calls are
@@ -347,7 +376,7 @@ export default { name: 'goodapi', label: 'GoodAPI', catalog, image, text, video,
 // once text or a tool call has started to arrive, and a request that timed out is never repeated.
 const chatWaits = () => (process.env.FKM_CHAT_RETRY_WAITS || '3,8,20,45').split(',').map(Number).filter((n) => Number.isFinite(n) && n >= 0);
 const CHAT_RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
-export async function chatStream({ model, messages, tools, toolChoice = 'auto', keyRole = 'text', signal, onDelta, onRetry, maxTokens = 4096, timeoutMs = 300000 }) {
+async function chatStream({ model, messages, tools, toolChoice = 'auto', keyRole = 'text', signal, onDelta, onRetry, maxTokens = 4096, timeoutMs = 300000 }) {
   const key = creds(keyRole);
   let body = { model, messages, ...(tools?.length ? { tools, tool_choice: toolChoice } : {}), stream: true, stream_options: { include_usage: true }, max_tokens: maxTokens };
   const waits = chatWaits(); let transient = 0;
@@ -430,3 +459,11 @@ export async function chatStream({ model, messages, tools, toolChoice = 'auto', 
     } finally { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); }
   }
 }
+
+const api = { name, label, type, catalog, image, text, video, test, balance, perCredit, usedQuota, chatStream };
+return api;
+}
+
+const builtin = createGoodapiProvider(() => getSettings().providers.goodapi, { name: 'goodapi', label: 'GoodAPI', type: 'goodapi', env: ENV, defaultBase: 'https://api.goodapi.click' });
+export const { catalog, image, text, video, test, balance, perCredit, usedQuota, chatStream } = builtin;
+export default builtin;

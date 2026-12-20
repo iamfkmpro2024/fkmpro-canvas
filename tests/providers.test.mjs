@@ -134,3 +134,45 @@ test('Guagu video: a resumed order is looked up by its key before anything is re
   assert.equal(posts().length, 0);
   assert.equal(job.remoteId, TASK);
 });
+
+test('GoodAPI image: a reference image is uploaded to /v1/images/edits with the typed @Image1 prompt translated', async () => {
+  let seen = null;
+  handler = async (c, init) => {
+    if (c.host === 'goodapi.mock' && c.path === '/v1/images/edits') {
+      const files = init.body.getAll('image[]');
+      seen = { prompt: init.body.get('prompt'), model: init.body.get('model'), files: await Promise.all(files.map(async (f) => ({ name: f.name, type: f.type, bytes: Buffer.from(await f.arrayBuffer()) }))) };
+      return json(200, { data: [{ b64_json: PNG.toString('base64') }] });
+    }
+    throw new Error(`unexpected ${c.method} ${c.host}${c.path}`);
+  };
+  const model = { label: 'GPT Image 2.6', keyRole: 'image', caps: models.goodapiImageCaps('gpt-image-2.6') };
+  const ref = { id: 'as_ref123456', kind: 'image', name: 'photo.png', buf: PNG, mime: 'image/png', ext: 'png' };
+  const [out] = await goodapi.image({ ...imgJob('gpt-image-2.6'), prompt: 'Transforme [Image 1] en aquarelle' }, { ...ctx(model), refs: [ref] });
+  assert.equal(out.length, PNG.length);
+  assert.equal(seen.prompt, 'Transforme [Image 1] en aquarelle');
+  assert.equal(seen.model, 'gpt-image-2.6');
+  assert.equal(seen.files.length, 1);
+  assert.equal(seen.files[0].name, 'ref1.png');
+  assert.equal(seen.files[0].type, 'image/png');
+  assert.ok(seen.files[0].bytes.equals(PNG));
+  assert.equal(posts().length, 1);
+});
+
+test('Guagu image: a reference image is uploaded to /openai/v1/images/edits', async () => {
+  let seen = null;
+  handler = async (c, init) => {
+    if (c.path === '/openapi/openai/v1/images/edits') {
+      const files = init.body.getAll('image');
+      seen = { prompt: init.body.get('prompt'), files: await Promise.all(files.map(async (f) => Buffer.from(await f.arrayBuffer()))) };
+      return json(200, { data: [{ b64_json: PNG.toString('base64') }] });
+    }
+    throw new Error(`unexpected ${c.method} ${c.host}${c.path}`);
+  };
+  const ref = { id: 'as_ref123456', kind: 'image', name: 'photo.png', buf: PNG, mime: 'image/png', ext: 'png' };
+  const [out] = await guagu.image({ ...imgJob('gpt-image-2.5'), prompt: 'Transforme [Image 1] en aquarelle' }, { ...ctx({ label: 'GPT Image 2.5', caps: {} }), refs: [ref] });
+  assert.equal(out.length, PNG.length);
+  assert.ok(seen);
+  assert.equal(seen.files.length, 1);
+  assert.ok(seen.files[0].equals(PNG));
+  assert.equal(seen.prompt, 'Transforme [Image 1] en aquarelle');
+});

@@ -1,4 +1,4 @@
-# FKMPro Canvas
+# Videowise
 
 **Canevas infini local pour créer des images, des vidéos et des textes avec l’IA** — chaque génération est un nœud, chaque lien une référence. Vidéo multimodale (images, vidéos, audios et textes dans une même vidéo), agent IA autonome avec skills et pièces jointes, mode Démo gratuit pour tout essayer sans clé.
 
@@ -15,7 +15,7 @@
 - **Outils vidéo** (ffmpeg) : image à un instant, extrait, son, nouvelle bande son, assemblage de scènes.
 - **Préréglages** : 40 effets image et 21 mouvements de caméra prêts, plus les tiens.
 - **Agent IA autonome** (chat) branché sur tes modèles de chat. Donne-lui une idée, un prompt ou un projet : il le réalise **de bout en bout** — plan, nœuds, prompts, images, vidéos, attente des résultats, étapes suivantes — sans te redemander à chaque étape, dans la limite d’un **budget par demande** (5 crédits par défaut). Tu peux lui écrire pendant qu’il travaille ; il ne te pose une question que s’il lui manque une information indispensable. Au choix, mode **pas à pas** : il te demande avant chaque génération.
-- **Skills** : tes procédures réutilisables, tapées `/nom` dans le chat ou épinglées à un projet ; import / export en Markdown (compatible SKILL.md).
+- **Skills** : tes procédures réutilisables, tapées `/nom` dans le chat ou épinglées à un projet ; import en Markdown (compatible SKILL.md) ou en archive **ZIP** (dossier d’un skill), export en Markdown.
 - **Pièces jointes** dans le chat : images, vidéos, audios, **PDF** (texte + pages en images), **Word**, fichiers texte.
 - **Coûts maîtrisés** : coût affiché avant chaque génération, confirmation au-delà d’un seuil, budget par demande pour l’agent autonome, jamais de double débit sur une coupure réseau, optimiseur de crédits.
 - **Local et privé** : serveur Node sur `127.0.0.1`, tes clés ne quittent jamais ton PC et ne sont jamais envoyées au navigateur.
@@ -38,7 +38,7 @@ git clone https://github.com/iamfkmpro2024/fkmpro-canvas.git
 cd fkmpro-canvas
 ```
 
-- **Windows** : double-clique sur `Lancer-FKMPro-Canvas.cmd`.
+- **Windows** : double-clique sur `Lancer-Videowise.cmd`.
 - **macOS / Linux** : `./lancer.sh`
 
 Le lanceur installe les dépendances et construit l’interface au premier lancement, puis démarre le serveur et ouvre le navigateur sur `http://127.0.0.1:47700`. Ferme la fenêtre du serveur pour arrêter l’application.
@@ -93,6 +93,6 @@ Structure : `server.mjs` + `server/` (serveur Node sans dépendance : API, fourn
 
 ## English summary
 
-FKMPro Canvas is a local web app (Node server on `127.0.0.1` + React UI) to create AI images, videos and texts on an infinite canvas where every generation is a node and every link a reference. It supports multimodal video references with per-link roles and real model limits, continuity sheets, ffmpeg video tools, presets, a credit-aware launcher (cost shown, confirmation threshold, no double billing on network drops), and a built-in AI agent. In **autonomous mode** (the default) it carries a request through on its own — plans, creates nodes, launches generations, waits for the results and chains the next steps — within a per-request credit budget, asking only when essential information is missing or the budget is used up; you can write to it while it works. In **step-by-step mode** it asks before every generation. It edits the canvas, reads attached files (images, videos, audio, PDF, Word, text) and follows reusable **skills** tagged with `/name`. Providers: GoodAPI (OpenAI-compatible gateway) and Guagu; a free offline **Demo** provider lets you try everything without any key. API keys stay on your machine and are never sent to the browser.
+Videowise is a local web app (Node server on `127.0.0.1` + React UI) to create AI images, videos and texts on an infinite canvas where every generation is a node and every link a reference. It supports multimodal video references with per-link roles and real model limits, continuity sheets, ffmpeg video tools, presets, a credit-aware launcher (cost shown, confirmation threshold, no double billing on network drops), and a built-in AI agent. In **autonomous mode** (the default) it carries a request through on its own — plans, creates nodes, launches generations, waits for the results and chains the next steps — within a per-request credit budget, asking only when essential information is missing or the budget is used up; you can write to it while it works. In **step-by-step mode** it asks before every generation. It edits the canvas, reads attached files (images, videos, audio, PDF, Word, text) and follows reusable **skills** tagged with `/name`. Providers: GoodAPI (OpenAI-compatible gateway) and Guagu; a free offline **Demo** provider lets you try everything without any key. API keys stay on your machine and are never sent to the browser.
 
-Install: Node.js 22 LTS (or 20.19+), optional ffmpeg, then `npm install && npm run build && npm start` (or the `Lancer-FKMPro-Canvas.cmd` / `lancer.sh` launchers) and open `http://127.0.0.1:47700`. The UI is in French.
+Install: Node.js 22 LTS (or 20.19+), optional ffmpeg, then `npm install && npm run build && npm start` (or the `Lancer-Videowise.cmd` / `lancer.sh` launchers) and open `http://127.0.0.1:47700`. The UI is in French.

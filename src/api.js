@@ -4,7 +4,7 @@ let session = null;
 export async function getSession(force = false) {
   if (!session || force) {
     const r = await fetch('/api/session', { cache: 'no-store' });
-    if (!r.ok) throw new Error('Serveur local injoignable — relance « Lancer-FKMPro-Canvas ».');
+    if (!r.ok) throw new Error('Serveur local injoignable — relance « Lancer-Videowise ».');
     session = await r.json();
   }
   return session;
@@ -20,7 +20,7 @@ async function call(method, path, body, { raw = false, headers = {}, keepalive =
     else { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
   }
   let r;
-  try { r = await fetch(path, init); } catch { throw new ApiError('Serveur local injoignable — la fenêtre « FKMPro Canvas » est-elle ouverte ?', 0); }
+  try { r = await fetch(path, init); } catch { throw new ApiError('Serveur local injoignable — la fenêtre « Videowise » est-elle ouverte ?', 0); }
   if (r.status === 403 && !retried) { await getSession(true); return call(method, path, body, { raw, headers, keepalive, retried: true }); }
   const ct = r.headers.get('content-type') || '';
   const data = ct.includes('json') ? await r.json().catch(() => null) : await r.text();
@@ -35,7 +35,7 @@ export async function streamPost(path, body, onEvent, signal, retried = false) {
   const s = await getSession(retried);
   let r;
   try { r = await fetch(path, { method: 'POST', headers: { 'X-FKM-Token': s.token, 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal, cache: 'no-store' }); }
-  catch (e) { if (signal?.aborted) throw e; throw new ApiError('Serveur local injoignable — la fenêtre « FKMPro Canvas » est-elle ouverte ?', 0); }
+  catch (e) { if (signal?.aborted) throw e; throw new ApiError('Serveur local injoignable — la fenêtre « Videowise » est-elle ouverte ?', 0); }
   if (r.status === 403 && !retried) return streamPost(path, body, onEvent, signal, true); // server restarted: new session token
   if (!r.ok) { const j = await r.json().catch(() => null); throw new ApiError(j?.error || `Erreur ${r.status}`, r.status); }
   const reader = r.body.getReader(); const dec = new TextDecoder(); let buf = '';
@@ -59,6 +59,7 @@ export const API = {
   settings: () => call('GET', '/api/settings'),
   saveSettings: (patch) => call('PUT', '/api/settings', patch),
   testProvider: (name) => call('POST', `/api/providers/${name}/test`),
+  quoteJob: (name, input) => call('POST', `/api/providers/${name}/quote`, input),
   stats: () => call('GET', '/api/stats'),
   openDataFolder: () => call('POST', '/api/open-data-folder'),
 
@@ -96,13 +97,17 @@ export const API = {
   setPresetCover: (presetId, assetId) => call('PUT', `/api/presets/covers/${presetId}`, { assetId }),
 
   previewJob: (input) => call('POST', '/api/jobs/preview', input),
-  balances: () => call('GET', '/api/balances'),
+  balances: (refresh = false) => call('GET', `/api/balances${refresh ? '?refresh=1' : ''}`),
   testStorage: () => call('POST', '/api/storage/test'),
   sheets: () => call('GET', '/api/continuity'),
   createSheet: (data) => call('POST', '/api/continuity', data),
   updateSheet: (id, data) => call('PATCH', `/api/continuity/${id}`, data),
   deleteSheet: (id) => call('DELETE', `/api/continuity/${id}`),
   derive: (input) => call('POST', '/api/media/derive', input),
+  previzStart: (input) => call('POST', '/api/previz/start', input),
+  previzFrame: (id, blob) => call('POST', `/api/previz/frame/${id}`, blob, { raw: true, headers: { 'Content-Type': 'image/jpeg' } }),
+  previzFinish: (id) => call('POST', `/api/previz/finish/${id}`, {}),
+  previzCancel: (id) => call('POST', `/api/previz/cancel/${id}`, {}),
   assetsMeta: (ids) => call('GET', `/api/assets-meta?ids=${ids.join(',')}`),
   agentInfo: () => call('GET', '/api/agent/info'),
   agentConversations: () => call('GET', '/api/agent/conversations'),
@@ -112,6 +117,7 @@ export const API = {
   skills: () => call('GET', '/api/skills'),
   skill: (slug) => call('GET', `/api/skills/${encodeURIComponent(slug)}`),
   createSkill: (data) => call('POST', '/api/skills', data),
+  importSkillsZip: (file) => call('POST', '/api/skills/import-zip', file, { raw: true, headers: { 'Content-Type': 'application/zip' } }),
   updateSkill: (slug, data) => call('PATCH', `/api/skills/${encodeURIComponent(slug)}`, data),
   linkSkill: (slug, canvasId, on) => call('PUT', `/api/skills/${encodeURIComponent(slug)}/canvases/${canvasId}`, { on }),
   deleteSkill: (slug) => call('DELETE', `/api/skills/${encodeURIComponent(slug)}`),

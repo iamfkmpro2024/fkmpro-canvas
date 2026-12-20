@@ -1,5 +1,5 @@
 {
-  "name": "fkmpro-canvas",
+  "name": "videowise",
   "version": "1.2.1",
   "private": true,
   "description": "Canevas infini local pour créer images, vidéos et textes avec l’IA (GoodAPI, Guagu, mode Démo gratuit), avec un agent IA, des skills et des références multimodales. Local infinite canvas for AI images, videos and texts.",
@@ -22,14 +22,15 @@
     "dev": "vite",
     "build": "vite build",
     "start": "node server.mjs",
-    "test": "node --test tests/smoke.test.mjs tests/providers.test.mjs tests/multimodal.test.mjs tests/multimodal-providers.test.mjs tests/agent.test.mjs tests/skills.test.mjs tests/canvasview.test.mjs tests/chatstream.test.mjs",
+    "test": "node --test tests/smoke.test.mjs tests/providers.test.mjs tests/multimodal.test.mjs tests/multimodal-providers.test.mjs tests/agent.test.mjs tests/skills.test.mjs tests/canvasview.test.mjs tests/chatstream.test.mjs tests/models.test.mjs tests/prompt.test.mjs tests/custom-providers.test.mjs tests/zhiying.test.mjs tests/previz.test.mjs tests/wivy.test.mjs tests/upup.test.mjs",
     "setup": "npm install && npm run build"
   },
   "dependencies": {
     "@xyflow/react": "^13.1.0",
     "lucide-react": "^1.91.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^6.3.1",

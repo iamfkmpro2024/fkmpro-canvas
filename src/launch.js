@@ -5,10 +5,16 @@ import { confirmDialog, getState } from './store.js';
 
 export function needsConfirm(model, kind, cost) {
   if (!model || model.provider === 'demo') return false;
+  if (model.providerType === 'wivy') return true; // exact quote maximum must always be accepted by the user
   if (cost?.amount == null) return kind !== 'text'; // unknown price: images and videos are billed (text: per token, cheap)
   return cost.amount > 0 && cost.amount >= (getState().settings?.confirmAbove ?? 1);
 }
 const fmtCr = (n) => String(Math.round((Number(n) || 0) * 1000) / 1000).replace('.', ',');
+const fmtQuoteMax = (maximum, currency) => {
+  const n = Number(maximum);
+  const cur = !currency || currency === 'USD' ? '$' : currency;
+  return `${Number.isFinite(n) ? n.toFixed(2).replace('.', ',') : maximum} ${cur}`;
+};
 
 // Resolves to the created job, or null when the user cancelled. `onStart` runs once confirmed, just before sending.
 // `confirmed: true` = the caller already asked the user.
@@ -23,6 +29,33 @@ export async function launchJob(input, { model, cost, detail = '', onStart, conf
   if (signal?.aborted) return null;
   const paid = !!model && model.provider !== 'demo';
   const ask = (title, message) => confirmDialog({ title, message, confirmLabel: 'Lancer', initialFocus: 'cancel', signal });
+  // Wivy: free quote on the exact input, then the user accepts its maximum before anything is submitted.
+  // Mandatory even in the agent's autonomous mode and below the usual threshold.
+  if (paid && model.providerType === 'wivy') {
+    const quote = await API.quoteJob(model.provider, { modelId: model.id, prompt: input.prompt, params: input.params, refs: input.refs, kind: input.kind });
+    if (signal?.aborted) return null;
+    const maxTxt = fmtQuoteMax(quote.maximum, quote.currency);
+    const details = [
+      quote.mode ? `mode ${quote.mode}` : '',
+      quote.seconds ? `${quote.seconds} s` : '',
+      quote.resolution || '',
+      quote.ratio || '',
+      quote.voice ? `voix ${quote.voice}` : '',
+      quote.targetLang ? `langue ${quote.targetLang}` : '',
+    ].filter(Boolean).join(' · ');
+    const ok = await confirmDialog({
+      title: 'Confirmer le devis Wivy',
+      message: `${model.label}${model.providerLabel ? ` (${model.providerLabel})` : ''} — devis maximum ${maxTxt}${details ? ` (${details})` : ''}. Aucun montant n’est débité avant ta confirmation. Confirmer et lancer ?`,
+      confirmLabel: 'Confirmer et lancer', cancelLabel: 'Annuler', initialFocus: 'cancel', signal,
+    });
+    if (!ok || signal?.aborted) return null;
+    onStart?.();
+    try {
+      return await API.createJob({ ...input, confirmed: true, quoteToken: quote.token, confirmedCost: Number(quote.maximum) });
+    } catch (e) {
+      throw e;
+    }
+  }
   if (!confirmed && paid && Number.isFinite(budgetLeft)) {
     if (cost?.extraUnknown) {
       if (!(await ask('Supplément au prix inconnu', `${model.label}${model.providerLabel ? ` (${model.providerLabel})` : ''} — coût estimé ${cost.label}${detail}, plus un supplément non publié pour les vidéos de référence : l’agent ne peut pas le compter dans son budget. Lancer quand même ?`))) return null;

@@ -117,6 +117,11 @@ export function checkRefs({ caps, label = 'Ce modèle', items, seconds, promptLe
   }
   if (r.total && list.length > r.total) errors.push(`${label} accepte au plus ${r.total} références au total (${list.length} reliées).`);
   if (r.minImages && by.image.length < r.minImages) errors.push(`${label} exige au moins ${plural(r.minImages, 'image')} de référence.`);
+  for (const k of ['video', 'audio']) if (r[k]?.min && by[k].length < r[k].min) errors.push(`${label} exige au moins ${plural(r[k].min, KIND_FR[k])} de référence.`);
+  if (Array.isArray(r.anyOf)) for (const group of r.anyOf) {
+    const kinds = (Array.isArray(group) ? group : []).filter((k) => KINDS.includes(k));
+    if (kinds.length && !kinds.some((k) => (by[k]?.length || 0) > 0)) errors.push(`${label} exige au moins une référence : ${kinds.map((k) => KIND_FR[k] || k).join(' ou ')}.`);
+  }
   if (r.video?.needsImage && by.video.length && !by.image.length) errors.push(`${label} : une vidéo de référence doit être accompagnée d’au moins une image de référence.`);
   // Roles
   for (const it of list) {
@@ -167,10 +172,13 @@ export function orderItems(items) {
 }
 
 const KIND_EN = { image: 'Image', video: 'Video', audio: 'Audio' };
-// Citation formats: 'at' = @Image1 (Seedance 2.5/2.6, Muse — official docs), 'bracket' = [Image 1] (Seedance 2.0,
-// HappyWan and unknown engines), 'start' = the only image is the starting image (Veo, Omni Flash).
-export const refLabel = (it, format = 'bracket') => (format === 'at' ? `@${KIND_EN[it.kind]}${it.index}` : format === 'start' ? 'the starting image' : `[${KIND_EN[it.kind]} ${it.index}]`);
+const KIND_UPUP = { image: '图片', video: '视频', audio: '音频' };
+// Citation formats: 'upup' = @图片1/@视频1/@音频1 (UpUp / Up8.me), 'at' = @Image1 (Seedance 2.5/2.6, Muse —
+// official docs), 'bracket' = [Image 1] (Seedance 2.0, HappyWan and unknown engines), 'start' = the only image
+// is the starting image (Veo, Omni Flash).
+export const refLabel = (it, format = 'bracket') => (format === 'upup' ? `@${KIND_UPUP[it.kind]}${it.index}` : format === 'at' ? `@${KIND_EN[it.kind]}${it.index}` : format === 'start' ? 'the starting image' : `[${KIND_EN[it.kind]} ${it.index}]`);
 export function citationFormat(caps) {
+  if (caps?.engine === 'upup' || caps?.refs?.citation === 'upup') return 'upup';
   if (caps?.refs?.image?.mode === 'start') return 'start';
   const e = caps?.engine || '';
   return /^seedance(-flash)?$/.test(e) || e === 'muse' ? 'at' : 'bracket';
@@ -226,10 +234,11 @@ export function audioDirectionText(a) {
 
 // Cost of a video with these references (credits): per clip or per second, plus a per-second surcharge for
 // reference videos when the provider bills them (GoodAPI HappyWan: +0.3 / s, rounded up).
-export function videoCost(model, seconds, items = []) {
+export function videoCost(model, seconds, items = [], resolution = null) {
   const p = model?.price;
   if (!p || p.amount == null || p.per === 'tokens') return null;
-  let amount = p.per === 'second' ? p.amount * (seconds || 5) : p.amount;
+  const unit = resolution && p.tiers && p.tiers[resolution] != null ? Number(p.tiers[resolution]) : p.amount;
+  let amount = p.per === 'second' ? unit * (seconds || 5) : unit;
   const extra = model.caps?.billing?.refVideoPerSecond;
   let refSec = 0;
   if (extra) {

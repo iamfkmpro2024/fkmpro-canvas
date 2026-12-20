@@ -4,6 +4,7 @@ import { useApp, setTheme, toast, setState, getState } from '../store.js';
 import { API } from '../api.js';
 import { go } from '../router.js';
 import { cx, fmtBytes } from '../util.js';
+import CreditWidgets from './CreditWidgets.jsx';
 
 export async function newCanvas(extra = {}) {
   try { const c = await API.createCanvas({ name: 'Canevas sans titre', ...extra }); go(`/canvas/${c.id}`); }
@@ -14,7 +15,7 @@ export function Logo({ compact }) {
   return (
     <div className={cx('logo', compact && 'compact')}>
       <div className="logo-mark"><InfinityIcon size={20} strokeWidth={2.6} /></div>
-      {!compact && <div className="logo-text"><b>FKMPro Canvas</b><span>Canevas infini</span></div>}
+      {!compact && <div className="logo-text"><b>Videowise</b><span>Canevas infini</span></div>}
     </div>
   );
 }
@@ -38,9 +39,10 @@ const RES = [
 export default function Shell({ route, children }) {
   const [stats, setStats] = useState(null);
   const session = useApp('session');
+  const agentOpen = useApp('agentOpen');
   useEffect(() => { API.stats().then(setStats).catch(() => {}); }, [route.name]);
   return (
-    <div className="shell">
+    <div className={cx('shell', agentOpen && 'agent-open')}>
       <aside className="sidebar">
         <a href="#/" className="sidebar-logo"><Logo /></a>
         <button type="button" className="btn new-canvas" onClick={() => newCanvas()}><Plus size={18} />Nouveau canevas</button>
@@ -56,7 +58,7 @@ export default function Shell({ route, children }) {
       </aside>
       <div className="main">
         <header className="topbar">
-          <div className="grow" />
+          <div className="credit-slot"><CreditWidgets /></div>
           <button type="button" className="btn ghost small agent-open-btn" onClick={() => setState({ agentOpen: !getState().agentOpen })}><Bot size={15} />Agent</button>
           <ThemeToggle />
         </header>

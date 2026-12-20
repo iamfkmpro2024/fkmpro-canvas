@@ -2,10 +2,10 @@
 // against the model's real limits, @mention field (highlight + autocomplete), request preview, model
 // capabilities table / comparator, audio direction, scene cast (continuity sheets).
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { Image as ImageIcon, Video, Music, X, AtSign, ShieldCheck, AlertTriangle, Info, CheckCircle2, XCircle, HelpCircle, Users, Mic, Eye, Table2, Search, Plus, BookUser } from 'lucide-react';
+import { Image as ImageIcon, Video, Music, X, AtSign, ShieldCheck, AlertTriangle, Info, CheckCircle2, XCircle, HelpCircle, Users, Mic, Eye, Table2, Search, Plus, BookUser, HardDrive, ArrowRightLeft } from 'lucide-react';
 import { Modal, Popover, Spinner, Segmented } from '../ui.jsx';
 import { API } from '../api.js';
-import { cx, fmtNum, priceLabel, modelsFor } from '../util.js';
+import { cx, fmtNum, fmtMoney, priceLabel, modelsFor, estimate } from '../util.js';
 import { REF_ROLES, roleSupport, roleLabel, aliasProblem, TAG_RE, KIND_FR, videoCost, checkRefs } from '../shared/multimodal.js';
 import { roleBadge, sheetLabel, voiceAlias } from './refs.js';
 
@@ -105,7 +105,7 @@ function RefMenu({ item, model, actions, onClose }) {
 }
 
 // ------------------------------------------------------------------ counters + problems
-export function CapsBar({ model, analysis, params, onCaps }) {
+export function CapsBar({ model, analysis, params, onCaps, fallback, onUseFallback, onStorage }) {
   if (!model || !analysis) return null;
   const r = model.caps?.refs;
   const c = analysis.counts;
@@ -118,12 +118,35 @@ export function CapsBar({ model, analysis, params, onCaps }) {
   const audio = model.caps?.audioOut;
   return (
     <div className="mm-caps">
-      <button type="button" className="mm-caps-btn" onClick={onCaps} title="Capacités réelles de tous les modèles vidéo et comparaison"><Table2 size={13} />Capacités</button>
+      {model.kind !== 'audio' && <button type="button" className="mm-caps-btn" onClick={onCaps} title="Capacités réelles de tous les modèles vidéo et comparaison"><Table2 size={13} />Capacités</button>}
       {chip('image', ImageIcon)}{chip('video', Video)}{chip('audio', Music)}
       {sec && <span className="mm-count" title="Durées acceptées par ce modèle">{params.seconds} s · {sec.options ? sec.options.join('/') : `${sec.min}–${sec.max}`} s</span>}
-      <span className={cx('mm-count', audio === 'native' ? 'used' : '')} title={audio === 'native' ? 'Le modèle produit sa propre bande son (vérifié sur des vidéos réelles)' : 'Audio en sortie non vérifié pour ce modèle'}><Mic size={12} />{audio === 'native' ? 'son natif' : 'son ?'}</span>
+      {model.kind !== 'audio' && <span className={cx('mm-count', audio === 'native' ? 'used' : '')} title={audio === 'native' ? 'Le modèle produit sa propre bande son (vérifié sur des vidéos réelles)' : 'Audio en sortie non vérifié pour ce modèle'}><Mic size={12} />{audio === 'native' ? 'son natif' : 'son ?'}</span>}
       {r?.transport && <span className="mm-count" title={TRANSPORT[r.transport]?.long}>{TRANSPORT[r.transport]?.short}</span>}
-      {analysis.errors.length > 0 && <div className="mm-problems bad"><AlertTriangle size={13} /><div>{analysis.errors.map((e, i) => <div key={i}>{e}</div>)}</div></div>}
+      {analysis.errors.length > 0 && (() => {
+        const storageBlocked = analysis.errors.some((e) => e.includes('liens HTTPS'));
+        const showFix = storageBlocked && (onStorage || (fallback && onUseFallback));
+        const fbCost = fallback ? estimate(fallback, params) : null;
+        return (
+          <div className={cx('mm-problems bad', showFix && 'with-fix')}>
+            <AlertTriangle size={13} />
+            <div>
+              {analysis.errors.map((e, i) => <div key={i}>{e}</div>)}
+              {showFix && (
+                <div className="mm-fixes">
+                  {fallback && onUseFallback && (
+                    <button type="button" className="btn primary small" onClick={onUseFallback}
+                      title={`Basculer ce nœud sur ${fallback.label} (${fallback.providerLabel || fallback.provider}) : mêmes références, fichiers envoyés directement au fournisseur, sans stockage à configurer${fbCost?.label ? ` · ${fbCost.label} estimés` : ''}.`}>
+                      <ArrowRightLeft size={13} />Passer à {fallback.providerLabel || fallback.provider} · {fallback.label}
+                    </button>
+                  )}
+                  {onStorage && <button type="button" className="btn ghost small" onClick={onStorage}><HardDrive size={13} />Configurer le stockage privé</button>}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
       {!analysis.errors.length && analysis.warnings.length > 0 && <div className="mm-problems warn"><Info size={13} /><div>{analysis.warnings.map((e, i) => <div key={i}>{e}</div>)}</div></div>}
     </div>
   );
@@ -132,6 +155,9 @@ export const TRANSPORT = {
   'guagu-asset': { short: 'envoi officiel', long: 'Fichiers envoyés par l’envoi officiel de Guagu (asset://), jamais publiés.' },
   'https-url': { short: 'liens signés', long: 'GoodAPI exige des liens HTTPS : fichiers copiés dans TON stockage privé, liens signés temporaires, supprimés après la génération.' },
   'data-url': { short: 'intégré', long: 'L’image est intégrée à la requête (base64).' },
+  'zhiying-file': { short: 'envoi Zhiying', long: 'Fichiers envoyés à Zhiying AI via /v1/files (upload privé), puis référencés par leur identifiant de fichier.' },
+  'wivy-upload': { short: 'envoi Wivy', long: 'Fichiers envoyés à Wivy via /api/v1/assets/uploads (formulaire signé), vérifiés puis référencés par leur UUID de workspace.' },
+  'upup-file': { short: 'envoi UpUp', long: 'Fichiers envoyés à UpUp via POST /v1/files (multipart), puis référencés par leur fileId dans references[].' },
   none: { short: 'simulation', long: 'Démo : rien n’est envoyé.' },
 };
 
@@ -234,7 +260,7 @@ export function RequestPreview({ open, onClose, request, model }) {
     API.previewJob(request).then(setData).catch((e) => setData({ ok: false, errors: [e.message], warnings: [], infos: [], items: [] })).finally(() => setBusy(false));
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   const runDeep = async () => { setDeep({ loading: true }); try { const r = await API.previewJob({ ...request, deep: true }); setDeep(r.providerCheck || { ok: r.ok, message: r.errors?.join(' · ') || 'Rien à vérifier.' }); } catch (e) { setDeep({ ok: false, message: e.message }); } };
-  const label = (it) => (data?.citation === 'at' ? `@${{ image: 'Image', video: 'Video', audio: 'Audio' }[it.kind]}${it.index}` : data?.citation === 'start' ? 'image de départ' : `[${{ image: 'Image', video: 'Video', audio: 'Audio' }[it.kind]} ${it.index}]`);
+  const label = (it) => (data?.citation === 'upup' ? `@${{ image: '图片', video: '视频', audio: '音频' }[it.kind]}${it.index}` : data?.citation === 'at' ? `@${{ image: 'Image', video: 'Video', audio: 'Audio' }[it.kind]}${it.index}` : data?.citation === 'start' ? 'image de départ' : `[${{ image: 'Image', video: 'Video', audio: 'Audio' }[it.kind]} ${it.index}]`);
   return (
     <Modal open={open} onClose={onClose} title="Aperçu de la requête" subtitle={`${model?.label || ''} — ce qui sera réellement envoyé (gratuit, rien n’est lancé)`} width={860}>
       {busy || !data ? <div className="center pad40"><Spinner size={20} /></div> : (
@@ -245,7 +271,7 @@ export function RequestPreview({ open, onClose, request, model }) {
           {data.infos?.length > 0 && <ul className="rp-list">{data.infos.map((e, i) => <li key={i}>{e}</li>)}</ul>}
           <div className="rp-meta">
             <span><b>Transport</b> {TRANSPORT[data.transport]?.long || '—'}</span>
-            <span><b>Coût estimé</b> {data.estimate?.amount != null ? `${fmtNum(data.estimate.amount)} cr` : 'inconnu'}{data.estimate?.refVideoSeconds ? ` (dont ${data.estimate.refVideoSeconds} s de vidéo de référence)` : ''}{data.estimate?.note ? ` — ${data.estimate.note}` : ''}</span>
+            <span><b>Coût estimé</b> {data.estimate?.amount != null ? fmtMoney(data.estimate.amount, data.estimate.unit) : 'inconnu'}{data.estimate?.refVideoSeconds ? ` (dont ${data.estimate.refVideoSeconds} s de vidéo de référence)` : ''}{data.estimate?.note ? ` — ${data.estimate.note}` : ''}{model?.providerType === 'wivy' ? ' — devis exact confirmé avant envoi' : ''}</span>
           </div>
           {data.items?.length > 0 && (
             <table className="rp-table">
@@ -255,7 +281,7 @@ export function RequestPreview({ open, onClose, request, model }) {
           )}
           <div className="rp-prompt-head"><b>Prompt envoyé</b><span className="muted tiny">{data.finalPrompt?.length || 0} caractères{model?.caps?.promptMax ? ` / ${model.caps.promptMax}` : ''}</span></div>
           <pre className="rp-prompt">{data.finalPrompt}</pre>
-          {model?.provider === 'guagu' && data.ok && data.items?.length > 0 && (
+          {model?.providerType === 'guagu' && data.ok && data.items?.length > 0 && (
             <div className="row gap8 wrap">
               <button type="button" className="btn ghost" onClick={runDeep} disabled={deep?.loading}>{deep?.loading ? <Spinner size={14} /> : <ShieldCheck size={15} />}Vérifier chez Guagu (gratuit)</button>
               <span className="muted tiny">Envoie les fichiers par l’envoi officiel puis demande une estimation : aucune commande, aucun débit.</span>
@@ -274,6 +300,7 @@ const no = (title) => <span className="cap-no" title={title}><XCircle size={13} 
 const maybe = (v, title) => <span className="cap-maybe" title={title}><HelpCircle size={13} />{v}</span>;
 export function CapabilitiesModal({ open, onClose, catalog, current, items, params, settings, onChoose }) {
   const [q, setQ] = useState(''); const [prov, setProv] = useState('all'); const [onlyOk, setOnlyOk] = useState(false); const [sort, setSort] = useState('cost');
+  const provOptions = useMemo(() => { const map = new Map(); for (const m of modelsFor(catalog, 'video')) if (!map.has(m.provider)) map.set(m.provider, m.providerLabel || m.provider); return [{ value: 'all', label: 'Tous' }, ...[...map.entries()].map(([value, label]) => ({ value, label }))]; }, [catalog]);
   const rows = useMemo(() => {
     const list = modelsFor(catalog, 'video').filter((m) => (prov === 'all' || m.provider === prov) && (!q || fold(`${m.label} ${m.model} ${m.description}`).includes(fold(q))));
     return list.map((m) => {
@@ -288,7 +315,7 @@ export function CapabilitiesModal({ open, onClose, catalog, current, items, para
     <Modal open={open} onClose={onClose} title="Capacités réelles des modèles vidéo" subtitle="Ce que chaque fournisseur accepte vraiment (sondes gratuites du 18 déc. 2026 + catalogues du jour). La dernière colonne compare avec CE nœud." width={1280} bodyClass="flush">
       <div className="caps-tools">
         <label className="pop-search"><Search size={14} /><input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filtrer…" /></label>
-        <Segmented small value={prov} onChange={setProv} options={[{ value: 'all', label: 'Tous' }, { value: 'goodapi', label: 'GoodAPI' }, { value: 'guagu', label: 'Guagu' }, { value: 'demo', label: 'Démo' }]} />
+        <Segmented small value={prov} onChange={setProv} options={provOptions} />
         <Segmented small value={sort} onChange={setSort} options={[{ value: 'cost', label: 'Moins cher pour ce nœud' }, { value: 'name', label: 'Nom' }]} />
         <label className="row gap6 tiny"><input type="checkbox" checked={onlyOk} onChange={(e) => setOnlyOk(e.target.checked)} />compatibles avec ce nœud seulement</label>
       </div>

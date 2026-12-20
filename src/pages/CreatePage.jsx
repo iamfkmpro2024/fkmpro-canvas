@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Image as ImageIcon, Video, Type, Plus, X, ArrowRight, Clapperboard, ImagePlus, PenLine, Boxes, ChevronLeft, ChevronRight, Wand2, Zap } from 'lucide-react';
+import { Image as ImageIcon, Video, Type, Music, Plus, X, ArrowRight, Clapperboard, ImagePlus, PenLine, Boxes, ChevronLeft, ChevronRight, Wand2, Zap } from 'lucide-react';
 import { useApp, prefs, toast, confirmDialog, setDirtyPage } from '../store.js';
 import { API } from '../api.js';
 import { go } from '../router.js';
@@ -9,6 +9,7 @@ import { cx, pickModel, defaultParams, estimate, collectInputs, assemblePrompt, 
 import { makeNode, nodeFromAsset, buildTextPrompt } from '../canvas/factory.js';
 import { launchJob, needsConfirm } from '../launch.js';
 import { refItemsFor, videoPromptOf, requestRefs } from '../canvas/refs.js';
+import { MentionInput, MentionStrip } from '../canvas/MultiRefs.jsx';
 
 const IDEAS = [
   { kind: 'image', tag: 'Architecture', title: 'Rendu 3D → photo réelle', ratio: '16:9', colors: ['#3b4a2a', '#c9a86a'], prompt: 'Transforme @Image1 en photographie d’architecture photoréaliste. Garde exactement le même cadrage, la même volumétrie et la position de chaque élément. Matériaux réels, lumière naturelle de saison sèche à Lubumbashi, ciel bleu avec quelques nuages, sol latéritique, végétation tropicale. Aucun texte, aucun logo.' },
@@ -22,6 +23,7 @@ const IDEAS = [
 const KINDS = [
   { value: 'image', label: 'Image', icon: ImageIcon },
   { value: 'video', label: 'Vidéo', icon: Video },
+  { value: 'audio', label: 'Audio', icon: Music },
   { value: 'text', label: 'Texte', icon: Type },
 ];
 
@@ -65,6 +67,18 @@ export default function CreatePage() {
   };
   const removeFile = (f) => { URL.revokeObjectURL(f.url); setFiles((all) => all.filter((x) => x !== f)); };
   const pickRefs = useFilePicker(addFiles, 'image/*,video/*,audio/*');
+  // @mention candidates for the prompt field: attached references numbered by kind (@Image1, @Vidéo1, @Audio1).
+  const mentionCandidates = useMemo(() => {
+    const out = []; const seen = new Set();
+    if (kind === 'audio') return out;
+    files.forEach((f, i) => {
+      const base = f.kind === 'image' ? 'Image' : f.kind === 'video' ? 'Vidéo' : 'Audio';
+      const token = `${base}${files.slice(0, i + 1).filter((x) => x.kind === f.kind).length}`;
+      if (seen.has(token.toLowerCase())) return; seen.add(token.toLowerCase());
+      out.push({ token, label: f.file?.name || token, thumb: f.kind === 'image' ? f.url : null, kind: f.kind });
+    });
+    return out;
+  }, [files, kind]);
 
   function applyIdea(idea) {
     setKindP(idea.kind);
@@ -83,15 +97,16 @@ export default function CreatePage() {
 
   async function start() {
     if (starting.current) return;
-    if (!prompt.trim()) { textRef.current?.focus(); return toast('Décris ce que tu veux créer.', 'info'); }
     if (!model) return toast('Aucun modèle disponible : vérifie les Paramètres.', 'error');
+    const needsText = kind !== 'audio' || model.caps?.requiresPrompt !== false;
+    if (needsText && !prompt.trim()) { textRef.current?.focus(); return toast(kind === 'audio' ? 'Écris le texte ou la description à générer.' : 'Décris ce que tu veux créer.', 'info'); }
     starting.current = true;
     try { await startNow(); } finally { starting.current = false; }
   }
   async function startNow() {
     // Asked here, before creating the canvas; the server would refuse an unconfirmed paid job anyway.
     let confirmed = false;
-    if (needsConfirm(model, kind, cost)) {
+    if (model?.providerType !== 'wivy' && needsConfirm(model, kind, cost)) {
       const price = cost?.amount == null ? (kind === 'text' ? 'facturé au token' : `prix inconnu (${kind === 'video' ? 'une vidéo coûte souvent plusieurs crédits' : 'image facturée'})`) : `coût estimé ${cost.label}`;
       if (!(await confirmDialog({ title: 'Confirmer la génération', message: `${model.label} (${model.providerLabel}) · ${price}. Lancer ?`, confirmLabel: 'Lancer' }))) return;
       confirmed = true;
@@ -113,7 +128,9 @@ export default function CreatePage() {
       for (const n of nodes) edges.push({ id: `e_${n.id}_${gen.id}`, source: n.id, target: gen.id, type: 'flow' });
       nodes.push(gen);
       const inputs = collectInputs(gen.id, nodes, edges);
-      const assembled = kind === 'video' ? { prompt: videoPromptOf(gen, inputs, []), refs: requestRefs(refItemsFor(gen, nodes, edges, [])) } : assemblePrompt(prompt, inputs);
+      const assembled = kind === 'video' ? { prompt: videoPromptOf(gen, inputs, []), refs: requestRefs(refItemsFor(gen, nodes, edges, [])) }
+        : kind === 'audio' ? { prompt: assemblePrompt(prompt, inputs, { keepMedia: true }).prompt, refs: requestRefs(refItemsFor(gen, nodes, edges, [])) }
+          : assemblePrompt(prompt, inputs);
       // The canvas keeps its nodes even if the job is refused (wrong reference, model in pause…): fix it there.
       try {
         const job = await launchJob({ kind, modelId: model.id, prompt: kind === 'text' ? buildTextPrompt(prompt, inputs, '') : assembled.prompt, params, refs: assembled.refs, canvasId: canvas.id, nodeId: gen.id }, { model, cost, confirmed });
@@ -191,19 +208,27 @@ export default function CreatePage() {
               <div key={f.url} className="ref-thumb">
                 {f.kind === 'image' ? <img src={f.url} alt="" /> : <span className="ref-kind">{f.kind === 'video' ? <Video size={18} /> : '♪'}</span>}
                 <span className="ref-tag" onClick={() => setPrompt((p) => `${p}${p && !p.endsWith(' ') ? ' ' : ''}@${f.kind === 'image' ? 'Image' : f.kind === 'video' ? 'Vidéo' : 'Audio'}${files.slice(0, i + 1).filter((x) => x.kind === f.kind).length} `)}>@{f.kind === 'image' ? 'Image' : f.kind === 'video' ? 'Vidéo' : 'Audio'}{files.slice(0, i + 1).filter((x) => x.kind === f.kind).length}</span>
+
                 <button type="button" className="ref-x" onClick={() => removeFile(f)} aria-label="Retirer"><X size={12} /></button>
               </div>
             ))}
           </div>
         )}
-        <textarea ref={textRef} className="composer-text" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)}
-          placeholder={kind === 'text' ? 'Demande un texte : scénario, script de pub, prompts…' : kind === 'video' ? 'Décris le plan : sujet, action, mouvement de caméra, lumière…' : 'Décris l’image : sujet, lieu, cadrage, lumière, style… (glisse des images ici comme références)'}
+        <MentionInput taRef={textRef} className="composer-text" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} candidates={mentionCandidates} spellCheck={false}
+          placeholder={kind === 'text' ? 'Demande un texte : scénario, script de pub, prompts…'
+            : kind === 'video' ? 'Décris le plan : sujet, action, mouvement de caméra, lumière…'
+              : kind === 'audio' ? (model?.caps?.audioKind === 'tts' ? 'Écris le texte à lire : script, dialogue, narration…'
+                : model?.caps?.audioKind === 'music' ? 'Décris la musique : style, instruments, ambiance, tempo…'
+                  : model?.caps?.audioKind === 'sfx' ? 'Décris le son ou l’effet sonore à créer…'
+                    : 'Relie un audio ou une vidéo et choisis les réglages ci-dessous.')
+                : 'Décris l’image : sujet, lieu, cadrage, lumière, style… (glisse des images ici comme références)'}
           onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (!e.repeat) start(); } }} />
+        {kind !== 'audio' && <MentionStrip value={prompt} candidates={mentionCandidates} onPick={() => textRef.current?.focus()} />}
         <div className="composer-bar">
           <button type="button" className="chip-btn" onClick={pickRefs}><Plus size={14} />Références</button>
           <ModelPicker catalog={catalog} kind={kind} value={model?.id} onChange={setModel} placement="bottom" />
           <SpecPicker kind={kind} model={model} params={params} onChange={setParams} placement="bottom" />
-          {kind !== 'text' && <button type="button" className="chip-btn" onClick={enhance} disabled={enhancing} data-tip="Réécrit ton idée en prompt détaillé (modèle texte)" data-tip-pos="bottom">{enhancing ? <Spinner size={14} /> : <Wand2 size={14} />}Améliorer</button>}
+          {kind !== 'text' && kind !== 'audio' && <button type="button" className="chip-btn" onClick={enhance} disabled={enhancing} data-tip="Réécrit ton idée en prompt détaillé (modèle texte)" data-tip-pos="bottom">{enhancing ? <Spinner size={14} /> : <Wand2 size={14} />}Améliorer</button>}
           <div className="grow" />
           {cost && <span className="cost"><Zap size={13} />{cost.label}</span>}
           <button type="button" className="btn primary" onClick={start} disabled={busy}>{busy ? <Spinner size={16} /> : null}Commencer <ArrowRight size={16} /></button>

@@ -1,6 +1,6 @@
 # Sécurité
 
-FKMPro Canvas est une application **locale** : un serveur Node sur ton PC et une interface dans ton navigateur.
+Videowise est une application **locale** : un serveur Node sur ton PC et une interface dans ton navigateur.
 
 ## Ce qui protège tes clés et tes données
 

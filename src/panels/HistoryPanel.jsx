@@ -5,7 +5,7 @@ import { API } from '../api.js';
 import { go } from '../router.js';
 import { toast } from '../store.js';
 import { Segmented, Empty, Spinner } from '../ui.jsx';
-import { cx, fmtDay, fmtTime, fmtDate, specLabel, download, fmtNum, compareItemFromAsset } from '../util.js';
+import { cx, fmtDay, fmtTime, fmtDate, specLabel, download, fmtNum, fmtMoney, compareItemFromAsset } from '../util.js';
 import CompareView from '../Compare.jsx';
 
 const KIND_ICON = { image: ImageIcon, video: Video, text: Type };
@@ -88,9 +88,9 @@ export default function HistoryPanel({ canvasId, onAdd, onRecheck }) {
           <div className="kv"><span>Statut</span><StatusBadge status={selected.status} /></div>
           {selected.error && <div className="error-box">{selected.error}</div>}
           <div className="kv"><span>Modèle</span><b>{selected.modelLabel}</b></div>
-          <div className="kv"><span>Fournisseur</span><b>{{ goodapi: 'GoodAPI', guagu: 'Guagu', demo: 'Démo' }[selected.provider] || selected.provider}</b></div>
+          <div className="kv"><span>Fournisseur</span><b>{{ goodapi: 'GoodAPI', guagu: 'Guagu', demo: 'Démo' }[selected.provider] || selected.providerLabel || selected.provider}</b></div>
           {selected.kind !== 'text' && <div className="kv"><span>Format</span><b>{specLabel(selected.kind, selected.params)}</b></div>}
-          <div className="kv"><span>Coût estimé</span><b>{selected.estimate?.amount != null ? `${fmtNum(selected.estimate.amount)} cr` : selected.estimate?.label || '—'}</b></div>
+          <div className="kv"><span>Coût {selected.estimate?.quote ? 'confirmé (max)' : 'estimé'}</span><b>{selected.estimate?.amount != null ? fmtMoney(selected.estimate.amount, selected.estimate.unit) : selected.estimate?.label || '—'}</b></div>
           <div className="kv"><span>Créée</span><b>{fmtDate(selected.createdAt)}</b></div>
           {selected.finishedAt && <div className="kv"><span>Durée</span><b>{Math.max(1, Math.round((selected.finishedAt - (selected.startedAt || selected.createdAt)) / 1000))} s</b></div>}
           <div className="detail-prompt">{selected.prompt}</div>
@@ -100,7 +100,7 @@ export default function HistoryPanel({ canvasId, onAdd, onRecheck }) {
             {(() => { const imgs = (selected.outputs || []).filter((o) => !o.missing && o.kind === 'image'); return imgs.length >= 2 && <button type="button" className="btn ghost small" onClick={() => setCompare(imgs.slice(0, 2).map((o, i) => compareItemFromAsset(o, `${selected.modelLabel} · image ${i + 1}`)))}><Columns2 size={14} />{imgs.length === 2 ? 'Comparer les 2 images' : 'Comparer les images 1 et 2'}</button>; })()}
             {onAdd && (selected.outputs?.length > 0 || selected.text) && <button type="button" className="btn primary small" onClick={() => onAdd(selected)}><Plus size={14} />Ajouter au canevas</button>}
             {selected.canvasId && selected.canvasId !== canvasId && <button type="button" className="btn ghost small" onClick={() => go(`/canvas/${selected.canvasId}?sel=${selected.nodeId || ''}`)}><ExternalLink size={14} />Ouvrir le canevas</button>}
-            {selected.status === 'error' && (selected.remoteId || selected.provider === 'guagu') && <button type="button" className="btn ghost small" onClick={() => recheck(selected)}><RefreshCw size={14} />Vérifier à nouveau</button>}
+            {selected.status === 'error' && (selected.remoteId || ['guagu', 'upup'].includes(selected.providerType)) && <button type="button" className="btn ghost small" onClick={() => recheck(selected)}><RefreshCw size={14} />Vérifier à nouveau</button>}
           </div>
         </aside>
       )}

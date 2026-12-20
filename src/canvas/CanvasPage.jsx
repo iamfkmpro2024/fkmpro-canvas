@@ -11,8 +11,8 @@ export default function CanvasPage({ id, query }) {
   const [error, setError] = useState(null);
   useEffect(() => { API.getCanvas(id).then(setDoc).catch((e) => setError(e.message)); }, [id]);
   useEffect(() => {
-    if (doc) document.title = `${doc.name} · FKMPro Canvas`;
-    return () => { document.title = 'FKMPro Canvas · Canevas infini'; };
+    if (doc) document.title = `${doc.name} · Videowise`;
+    return () => { document.title = 'Videowise · Canevas infini'; };
   }, [doc]);
   if (error) {
     return (

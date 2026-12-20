@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 const DATA = fs.mkdtempSync(path.join(os.tmpdir(), 'fkm-skills-test-'));
 process.env.FKM_DATA = DATA;
@@ -70,4 +71,55 @@ test('skills store: create, rename, pin to a canvas, previous versions kept, nam
   skills.deleteSkill('main');
   assert.throws(() => skills.getSkill('main'), /introuvable/);
   assert.ok(fs.readdirSync(path.join(dir, 'corbeille')).some((n) => n.startsWith('main.')));
+});
+
+// ---- ZIP archives (built here: no dependency) ------------------------------------------------
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(buf) { let c = 0xffffffff; for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
+function makeZip(files) {
+  const locals = []; const centrals = []; let off = 0;
+  for (const f of files) {
+    const data = Buffer.isBuffer(f.data) ? f.data : Buffer.from(f.data, 'utf8');
+    const comp = f.store ? data : zlib.deflateRawSync(data);
+    const name = Buffer.from(f.name, 'utf8'); const method = f.store ? 0 : 8; const crc = crc32(data);
+    const lh = Buffer.alloc(30 + name.length);
+    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x800, 6); lh.writeUInt16LE(method, 8);
+    lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(comp.length, 18); lh.writeUInt32LE(data.length, 22); lh.writeUInt16LE(name.length, 26); name.copy(lh, 30);
+    const ch = Buffer.alloc(46 + name.length);
+    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0x800, 8); ch.writeUInt16LE(method, 10);
+    ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(comp.length, 20); ch.writeUInt32LE(data.length, 24); ch.writeUInt16LE(name.length, 28); ch.writeUInt32LE(off, 42); name.copy(ch, 46);
+    locals.push(lh, comp); centrals.push(ch); off += lh.length + comp.length;
+  }
+  const cd = Buffer.concat(centrals); const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10); eocd.writeUInt32LE(cd.length, 12); eocd.writeUInt32LE(off, 16);
+  return Buffer.concat([...locals, cd, eocd]);
+}
+
+test('zip import: SKILL.md folder, multiple .md, stored/deflate, annexes ignored, bad archives refused', () => {
+  const one = skills.importSkillsZip(makeZip([
+    { name: 'mon-skill/SKILL.md', data: '---\nname: mon-skill\ndescription: "Un skill zippé"\n---\n\n# Mon skill\n\n1. Étape' },
+    { name: 'mon-skill/references/guide.md', data: '# Annexe\n\nDétails' },
+    { name: 'mon-skill/logo.png', data: Buffer.from([1, 2, 3]) },
+  ]));
+  assert.equal(one.skills.length, 1);
+  assert.equal(one.skills[0].slug, 'mon-skill');
+  assert.equal(one.skills[0].title, 'Mon skill');
+  assert.equal(one.skills[0].description, 'Un skill zippé');
+  assert.match(one.skills[0].body, /Étape/);
+  assert.ok(one.skills[0].warnings.some((w) => /2 fichiers annexes/.test(w)));
+  // folder name becomes the slug when SKILL.md has no name in its front matter
+  const folder = skills.importSkillsZip(makeZip([{ name: 'mon-skill-2/SKILL.md', data: '# Titre\n\nCorps' }]));
+  assert.equal(folder.skills[0].slug, 'mon-skill-2');
+  assert.equal(folder.skills[0].warnings.length, 0);
+  // stored (uncompressed) entry, our exported .md files at the root, macOS junk ignored
+  const multi = skills.importSkillsZip(makeZip([
+    { name: 'un.md', data: '# A\n\nCorps A', store: true },
+    { name: 'deux.md', data: shared.serializeSkill({ slug: 'deux', title: 'Deux', description: 'd', body: '# Deux\n\nCorps B' }) },
+    { name: '__MACOSX/._un.md', data: 'x' },
+  ]));
+  assert.deepEqual(multi.skills.map((s) => s.slug), ['un', 'deux']);
+  assert.match(multi.skills[0].body, /Corps A/);
+  // errors
+  assert.throws(() => skills.importSkillsZip(Buffer.from('pas un zip')), /ZIP invalide/);
+  assert.throws(() => skills.importSkillsZip(makeZip([{ name: 'photo.png', data: 'x' }])), /Aucun fichier Markdown/);
 });

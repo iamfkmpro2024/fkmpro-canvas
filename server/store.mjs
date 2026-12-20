@@ -156,7 +156,7 @@ export function addAsset(buf, { name = '', origin = 'upload', canvasId = null, j
   const id = newId('as');
   const base = slug(name.replace(/\.[a-z0-9]{2,5}$/i, ''), 32);
   const file = `${id}${base ? `-${base}` : ''}.${t.ext}`;
-  fs.writeFileSync(path.join(DIRS.files, file), buf);
+  fs.writeFileSync(path.join(DIRS.files, file), buf, { mode: 0o600 });
   const size = t.kind === 'image' ? imageSize(buf) : null;
   const a = {
     id, kind: t.kind, mime: t.mime, file, name: (name || `${t.kind}-${id.slice(-6)}.${t.ext}`).slice(0, 140), bytes: buf.length,

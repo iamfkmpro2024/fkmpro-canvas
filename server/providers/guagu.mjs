@@ -11,12 +11,15 @@ import { sizeFor, classicSize, videoSize } from '../models.mjs';
 import { guaguTierCaps } from '../refcaps.mjs';
 import { forgetGuaguAssets } from '../transport.mjs';
 
-const root = () => (getSettings().providers.guagu.baseUrl || 'https://chen.guagu.cc').replace(/\/+$/, '');
+// One Guagu Studio instance = one API entry (built-in Guagu, or a user-added Guagu-compatible API).
+export function createGuaguProvider(getConf, { name = 'guagu', label = 'Guagu', type = 'guagu', env = 'FKM_GUAGU_KEY', defaultBase = 'https://chen.guagu.cc' } = {}) {
+const conf = () => getConf() || {};
+const root = () => String(conf().baseUrl || defaultBase).replace(/\/+$/, '');
 const NATIVE = '/openapi/v1';
 const OPENAI = '/openapi/openai/v1';
 function key() {
-  const c = resolveKey(getSettings().providers.guagu.key, 'FKM_GUAGU_KEY');
-  if (!c?.key) throw new ProviderError('Clé Guagu introuvable — renseigne-la dans Paramètres.');
+  const c = resolveKey(conf().key, env);
+  if (!c?.key) throw new ProviderError(`Clé ${label} introuvable — renseigne-la dans Paramètres.`);
   return c.key;
 }
 async function request(path, init = {}, { timeoutMs = 60000, signal, idem } = {}) {
@@ -45,7 +48,7 @@ async function native(path, init, opts) {
   const res = await request(NATIVE + path, init, opts);
   const j = json(res);
   if (res.ok && j?.code === 0) return j.data;
-  throw new ProviderError(`Guagu ${res.status} : ${message(res)}`, { status: res.status, retryable: transient(res.status), retryAfter: res.retryAfter });
+  throw new ProviderError(`${label} ${res.status} : ${message(res)}`, { status: res.status, retryable: transient(res.status), retryAfter: res.retryAfter });
 }
 const firstItem = (d) => (Array.isArray(d) ? d[0] : (d?.items || d?.list || d?.data || [])[0] || (d?.id !== undefined ? d : null)) || null;
 
@@ -57,7 +60,7 @@ function frLabel(name = '') {
   s = s.replace(/\s+/g, ' ').trim();
   return /^wan/i.test(s) ? s.replace(/^wan4/i, 'Wan 4') : `Seedance ${s}`;
 }
-export async function catalog() {
+async function catalog() {
   try {
     const [imgs, vids, bal] = await Promise.all([
       native('/image-generations/models', {}, { timeoutMs: 20000 }),
@@ -65,14 +68,14 @@ export async function catalog() {
       native('/balance', {}, { timeoutMs: 20000 }).catch(() => null),
     ]);
     const models = [];
-    for (const m of imgs || []) models.push({ kind: 'image', model: m.model, label: `GPT Image 2.5 · ${m.name?.split('·').pop()?.trim() || m.model}`, description: 'GPT Image 2.5 via Guagu Studio : génération et retouche à partir de 4 images de référence au plus.', price: { amount: Number(m.credit_cost) || null, per: 'image', unit: 'cr' }, caps: { family: 'guagu', ratios: ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3'], resolutions: ['Auto'], counts: [1, 2, 4], maxRefs: 4 } });
+    for (const m of imgs || []) models.push({ kind: 'image', model: m.model, label: `GPT Image 2.5 · ${m.name?.split('·').pop()?.trim() || m.model}`, description: `GPT Image 2.5 via ${label === 'Guagu' ? 'Guagu Studio' : label} : génération et retouche à partir de 4 images de référence au plus.`, price: { amount: Number(m.credit_cost) || null, per: 'image', unit: 'cr' }, caps: { family: 'guagu', ratios: ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3'], resolutions: ['Auto'], counts: [1, 2, 4], maxRefs: 4 } });
     for (const m of vids || []) {
       const caps = guaguTierCaps(m);
       const r = caps.refs;
-      const desc = [m.resolution, `${caps.seconds.min} à ${caps.seconds.max} s`, `réf. ${r.image.max} images · ${r.video.max} vidéos · ${r.audio.max} audios`, r.minImages ? 'image obligatoire' : '', caps.perSecond ? `facturé à la seconde${caps.billing.inferred ? ' (déduit du prix)' : ''}` : 'prix par clip', caps.paused ? 'en pause chez Guagu' : ''].filter(Boolean).join(' · ');
+      const desc = [m.resolution, `${caps.seconds.min} à ${caps.seconds.max} s`, `réf. ${r.image.max} images · ${r.video.max} vidéos · ${r.audio.max} audios`, r.minImages ? 'image obligatoire' : '', caps.perSecond ? `facturé à la seconde${caps.billing.inferred ? ' (déduit du prix)' : ''}` : 'prix par clip', caps.paused ? `en pause chez ${label}` : ''].filter(Boolean).join(' · ');
       models.push({ kind: 'video', model: m.model, label: frLabel(m.name), description: desc, price: { amount: Number(m.credit_cost) || null, per: caps.perSecond ? 'second' : 'call', unit: 'cr' }, caps, disabled: caps.paused || Number(m.producible) === 0 });
     }
-    return { ok: true, models, balance: bal ? { amount: Number(bal.balance), frozen: Number(bal.frozen) || 0, unit: 'cr Guagu' } : null };
+    return { ok: true, models, balance: bal ? { amount: Number(bal.balance), frozen: Number(bal.frozen) || 0, unit: `cr ${label}` } : null };
   } catch (e) { return { ok: false, error: e.message, models: [] }; }
 }
 
@@ -86,10 +89,10 @@ async function pollNativeImage(id, ctx) {
       if (d.status === 'succeeded' && d.result?.image_url) return downloadResult(d.result.image_url, { signal: ctx.signal, maxBytes: 120 * 1024 * 1024 }, { what: 'fichier image' });
       if (d.status === 'failed' || d.status === 'canceled') {
         if (/暂未取回/.test(d.fail_reason || '')) { await native(`/image-generations/${encodeURIComponent(id)}/refresh`, { method: 'POST' }, { signal: ctx.signal }).catch(() => {}); }
-        else throw new ProviderError(`Image refusée par Guagu : ${scrub(d.fail_reason || d.status)} (commande ${id})`);
+        else throw new ProviderError(`Image refusée par ${label} : ${scrub(d.fail_reason || d.status)} (commande ${id})`);
       }
     }
-    if (i > 240) throw new ProviderError(`Image toujours en cours chez Guagu après 2 h (commande ${id}) : clique « Vérifier » plus tard.`);
+    if (i > 240) throw new ProviderError(`Image toujours en cours chez ${label} après 2 h (commande ${id}) : clique « Vérifier » plus tard.`);
     ctx.update({ statusText: 'Rendu en cours chez Guagu…' });
     await sleep(30000, ctx.signal);
   }
@@ -128,24 +131,24 @@ async function oneImage(job, ctx, baseIdem, size) {
       const d = json(res)?.data?.[0];
       if (d?.b64_json) return Buffer.from(d.b64_json, 'base64');
       if (d?.url && isPublicHttpsUrl(d.url)) return downloadResult(d.url, { signal: ctx.signal, maxBytes: 120 * 1024 * 1024 }, { what: 'fichier image' });
-      throw new ProviderError(`Réponse Guagu sans image : ${scrub(res.text.slice(0, 200))}`);
+      throw new ProviderError(`Réponse ${label} sans image : ${scrub(res.text.slice(0, 200))}`);
     }
     const msg = message(res);
     if (res.status === 400 && /size/i.test(msg) && curSize !== classic) { curSize = classic; idem = `${baseIdem}-c`; continue; } // new parameters = new key
     if (transient(res.status)) {
       const id = (msg.match(TASK_RE) || [])[1];
       if (id) return pollNativeImage(id, ctx); // Guagu dropped the call but gave the order id: follow it, never re-POST
-      if (attempt >= 8) throw new ProviderError(`Guagu indisponible (${res.status}) : ${msg}. Clique « Vérifier » plus tard (même commande, pas de double débit).`, { status: res.status });
+      if (attempt >= 8) throw new ProviderError(`${label} indisponible (${res.status}) : ${msg}. Clique « Vérifier » plus tard (même commande, pas de double débit).`, { status: res.status });
       const wait = res.status === 429 ? (res.retryAfter || 30) : Math.min(60, 15 * attempt);
-      ctx.update({ statusText: `Guagu occupé (${res.status}) — nouvel essai dans ${wait} s` });
+      ctx.update({ statusText: `${label} occupé (${res.status}) — nouvel essai dans ${wait} s` });
       await sleep(wait * 1000, ctx.signal);
       if (res.status !== 429) { const found = await findOrder('image', idem, ctx); if (found) return pollNativeImage(found, ctx); }
       continue;
     }
-    throw new ProviderError(`Guagu ${res.status} : ${msg}`, { status: res.status });
+    throw new ProviderError(`${label} ${res.status} : ${msg}`, { status: res.status });
   }
 }
-export async function image(job, ctx) {
+async function image(job, ctx) {
   const count = Math.max(1, Math.min(4, Number(job.params.count) || 1));
   const size = sizeFor(job.params.ratio || '1:1', '2K');
   let done = 0;
@@ -168,7 +171,7 @@ export async function image(job, ctx) {
 const nativeVideoId = (id) => String(id).replace(/^video_/, ''); // "video_" prefix is optional on Guagu's side
 
 // Guagu's Chinese refusals, in French (the original is kept in parentheses).
-export function frGuagu(msg) {
+function frGuagu(msg) {
   const m = String(msg || '');
   const rules = [
     [/本挡位不支持参考视频/, () => 'ce palier n’accepte pas de vidéo de référence'],
@@ -184,7 +187,7 @@ export function frGuagu(msg) {
 }
 
 // Official reference upload (free): returns { url: 'asset://…', durationMs }.
-export async function uploadReference({ buf, mime, name, kind }, signal) {
+async function uploadReference({ buf, mime, name, kind }, signal) {
   const form = new FormData();
   form.append('file', new Blob([buf], { type: mime }), name);
   form.append('kind', kind);
@@ -194,7 +197,7 @@ export async function uploadReference({ buf, mime, name, kind }, signal) {
     catch (e) { if (signal?.aborted || i >= 3) throw e; }
     const j = res ? json(res) : null;
     if (res?.ok && j?.code === 0 && j.data?.url) return { url: String(j.data.url), durationMs: Number(j.data.duration_ms) || null };
-    if (res && !transient(res.status)) throw new ProviderError(`Guagu refuse le fichier de référence (${res.status}) : ${frGuagu(message(res))}`, { status: res.status });
+    if (res && !transient(res.status)) throw new ProviderError(`${label} refuse le fichier de référence (${res.status}) : ${frGuagu(message(res))}`, { status: res.status });
     if (i >= 3) throw new ProviderError(`Envoi du fichier de référence impossible (${res?.status || 'réseau'}) : réessaie plus tard.`);
     await sleep(5000 * i, signal);
   }
@@ -203,14 +206,14 @@ export async function uploadReference({ buf, mime, name, kind }, signal) {
 // Refusals that may come from an expired asset:// handle (wording not documented: broad on purpose, the retry is free).
 const STALE_ASSET = /asset|素材|句柄|不存在|无效|过期|expired|not found/i;
 // The OpenAI-compatible path (verified since Dec 13) is kept for text-only and single-start-image videos.
-export const needsNative = (items) => items.length > 1 || (items.length === 1 && (items[0].kind !== 'image' || !['auto', 'first_frame'].includes(items[0].role || 'auto')));
+const needsNative = (items) => items.length > 1 || (items.length === 1 && (items[0].kind !== 'image' || !['auto', 'first_frame'].includes(items[0].role || 'auto')));
 const API_ROLE = { first_frame: 'first_frame', last_frame: 'last_frame' };
 function contentItem(it) {
   const type = `${it.kind}_url`;
   const role = it.kind === 'image' ? (API_ROLE[it.role] || 'reference_image') : it.kind === 'video' ? 'reference_video' : 'reference_audio';
   return { type, role, [type]: { url: it.url } };
 }
-export function nativeBody(job, caps, items) {
+function nativeBody(job, caps, items) {
   const ratio = caps.ratios.includes(job.params.ratio) ? job.params.ratio : caps.ratios[0];
   return { model: job.model, content: [{ type: 'text', text: job.finalPrompt || job.prompt }, ...items.map(contentItem)], duration: Number(job.params.seconds || caps.seconds.def), ratio };
 }
@@ -224,17 +227,17 @@ async function createOrder(path, payload, job, ctx, pick) {
     try { res = await request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload }, { signal: ctx.signal, timeoutMs: 120000 + Math.ceil(payload.length / 40000) * 1000, idem: job.idem }); }
     catch (e) { if (ctx.signal?.aborted) throw e; }
     if (res?.ok) { id = pick(json(res)); if (!id) throw new ProviderError(`Création sans identifiant : ${scrub(res.text.slice(0, 200))}`); break; }
-    if (res && !transient(res.status)) throw new ProviderError(`Guagu ${res.status} : ${frGuagu(message(res))}`, { status: res.status });
-    if (attempt >= 8) throw new ProviderError(`Guagu injoignable (${res?.status || 'réseau'}). La commande existe peut-être déjà : clique « Vérifier » plus tard (même commande, pas de double débit).`);
+    if (res && !transient(res.status)) throw new ProviderError(`${label} ${res.status} : ${frGuagu(message(res))}`, { status: res.status });
+    if (attempt >= 8) throw new ProviderError(`${label} injoignable (${res?.status || 'réseau'}). La commande existe peut-être déjà : clique « Vérifier » plus tard (même commande, pas de double débit).`);
     const wait = res?.status === 429 ? (res.retryAfter || 30) : Math.min(60, 15 * attempt);
-    ctx.update({ statusText: `Guagu occupé — nouvel essai dans ${wait} s (même commande, pas de double débit)` });
+    ctx.update({ statusText: `${label} occupé — nouvel essai dans ${wait} s (même commande, pas de double débit)` });
     await sleep(wait * 1000, ctx.signal);
     if (res?.status !== 429) id = (await findOrder('video', job.idem, ctx)) || null;
   }
   return String(id);
 }
 
-export async function video(job, ctx) {
+async function video(job, ctx) {
   const m = ctx.model; const caps = m.caps;
   const items = ctx.items || [];
   if (caps.requiresImage && !items.some((i) => i.kind === 'image')) throw new ProviderError(`${m.label} exige une image de départ : relie un nœud image.`);
@@ -254,7 +257,7 @@ export async function video(job, ctx) {
           if (e.status !== 400 && e.status !== 422) break; // busy / network: the creation itself will tell (same key, no double order)
           // A cached asset:// handle may have expired on Guagu's side (lifetime not documented): send the files again once.
           if (attempt === 1 && STALE_ASSET.test(e.message)) { forgetGuaguAssets(linked.map((i) => i.assetId)); linked = await ctx.guaguAssets(uploadReference); body = nativeBody(job, caps, linked); continue; }
-          throw new ProviderError(`Guagu refuse ces références avant tout débit : ${frGuagu(e.message.replace(/^Guagu \d+ : /, ''))}`, { status: e.status });
+          throw new ProviderError(`${label} refuse ces références avant tout débit : ${frGuagu(e.message.replace(new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} \\d+ : `), ''))}`, { status: e.status });
         }
       }
       let id;
@@ -289,11 +292,11 @@ async function followNative(job, ctx) {
       if (st === 'failed' || st === 'canceled') {
         const reason = d.fail_reason || st;
         if (/暂未取回/.test(reason) && refreshed++ < 5) await native(`/video-generations/${encodeURIComponent(id)}/refresh`, { method: 'POST' }, { signal: ctx.signal }).catch(() => {});
-        else throw new ProviderError(`Vidéo échouée chez Guagu : ${frGuagu(scrub(reason))} (commande ${job.remoteId})`);
+        else throw new ProviderError(`Vidéo échouée chez ${label} : ${frGuagu(scrub(reason))} (commande ${job.remoteId})`);
       } else {
         const mins = Math.round((Date.now() - (job.startedAt || started)) / 60000);
         const p = Number(d.progress);
-        ctx.update({ progress: Number.isFinite(p) && p > 0 ? p : job.progress, statusText: st === 'queued' ? `En file chez Guagu (${mins} min)` : `Génération${Number.isFinite(p) && p > 0 ? ` ${p} %` : '…'} (${mins} min)` });
+        ctx.update({ progress: Number.isFinite(p) && p > 0 ? p : job.progress, statusText: st === 'queued' ? `En file chez ${label} (${mins} min)` : `Génération${Number.isFinite(p) && p > 0 ? ` ${p} %` : '…'} (${mins} min)` });
       }
     } else misses++;
     if (Date.now() - started > 6 * 3600e3) throw new ProviderError(`Toujours en cours après 6 h (commande ${job.remoteId}) : clique « Vérifier » plus tard.`);
@@ -307,7 +310,7 @@ async function followNative(job, ctx) {
     throw new ProviderError('Le fichier reçu n’est pas une vidéo');
   } catch (e) {
     if (ctx.signal?.aborted) throw e;
-    throw new ProviderError(`La vidéo est prête chez Guagu (commande ${job.remoteId}) mais le téléchargement a échoué : ${e.message}. Clique « Vérifier » plus tard pour la récupérer sans repayer.`, { status: e.status });
+    throw new ProviderError(`La vidéo est prête chez ${label} (commande ${job.remoteId}) mais le téléchargement a échoué : ${e.message}. Clique « Vérifier » plus tard pour la récupérer sans repayer.`, { status: e.status });
   }
 }
 
@@ -319,7 +322,7 @@ async function followOpenAI(job, ctx) {
     try {
       const res = await request(`${OPENAI}/videos/${encodeURIComponent(job.remoteId)}`, {}, { signal: ctx.signal, timeoutMs: 60000 });
       if (res.ok) j = json(res);
-      else if (!transient(res.status)) throw new ProviderError(`Guagu ${res.status} : ${message(res)}`, { status: res.status });
+      else if (!transient(res.status)) throw new ProviderError(`${label} ${res.status} : ${message(res)}`, { status: res.status });
     } catch (e) { if (ctx.signal?.aborted || !e.retryable) throw e; }
     if (j) {
       misses = 0;
@@ -329,11 +332,11 @@ async function followOpenAI(job, ctx) {
         const reason = j.error?.message || j.fail_reason || st;
         if (/暂未取回/.test(reason) && refreshed++ < 5) { // finished but not fetched yet: ask Guagu to fetch it again (no new charge)
           await native(`/video-generations/${encodeURIComponent(nativeVideoId(job.remoteId))}/refresh`, { method: 'POST' }, { signal: ctx.signal }).catch(() => {});
-        } else throw new ProviderError(`Vidéo échouée chez Guagu : ${frGuagu(scrub(reason))} (commande ${job.remoteId})`);
+        } else throw new ProviderError(`Vidéo échouée chez ${label} : ${frGuagu(scrub(reason))} (commande ${job.remoteId})`);
       } else {
         const mins = Math.round((Date.now() - (job.startedAt || started)) / 60000);
         const p = Number(j.progress);
-        ctx.update({ progress: Number.isFinite(p) ? p : job.progress, statusText: st === 'queued' ? `En file chez Guagu (${mins} min)` : `Génération${Number.isFinite(p) ? ` ${p} %` : '…'} (${mins} min)` });
+        ctx.update({ progress: Number.isFinite(p) ? p : job.progress, statusText: st === 'queued' ? `En file chez ${label} (${mins} min)` : `Génération${Number.isFinite(p) ? ` ${p} %` : '…'} (${mins} min)` });
       }
     } else misses++;
     if (Date.now() - started > 6 * 3600e3) throw new ProviderError(`Toujours en cours après 6 h (commande ${job.remoteId}) : clique « Vérifier » plus tard.`);
@@ -350,28 +353,35 @@ async function followOpenAI(job, ctx) {
       throw new ProviderError(`Téléchargement impossible (${res.status})`, { status: res.status });
     } catch (e) {
       if (ctx.signal?.aborted) throw e;
-      if (i >= 4) throw new ProviderError(`La vidéo est prête chez Guagu (commande ${job.remoteId}) mais le téléchargement a échoué : ${e.message}. Clique « Vérifier » plus tard pour la récupérer sans repayer.`, { status: e.status });
+      if (i >= 4) throw new ProviderError(`La vidéo est prête chez ${label} (commande ${job.remoteId}) mais le téléchargement a échoué : ${e.message}. Clique « Vérifier » plus tard pour la récupérer sans repayer.`, { status: e.status });
       await sleep(10000 * i, ctx.signal);
     }
   }
 }
 
 // Free check of a request against a tier (« Vérifier chez Guagu »): official upload + /estimate, no order.
-export async function precheck(job, ctx) {
+async function precheck(job, ctx) {
   const linked = await ctx.guaguAssets(uploadReference);
   const body = nativeBody(job, ctx.model.caps, linked);
   try {
     const est = await native('/video-generations/estimate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, { signal: ctx.signal, timeoutMs: 30000 });
-    return { ok: true, cost: est?.estimated_cost ?? null, message: `Guagu accepte ces références (estimation ${est?.estimated_cost ?? '?'} cr${ctx.model.caps.perSecond ? ' par seconde' : ''}).` };
+    return { ok: true, cost: est?.estimated_cost ?? null, message: `${label} accepte ces références (estimation ${est?.estimated_cost ?? '?'} cr${ctx.model.caps.perSecond ? ' par seconde' : ''}).` };
   } catch (e) { return { ok: false, message: frGuagu(String(e.message).replace(/^Guagu \d+ : /, '')) }; }
 }
 
-export async function balance() {
-  try { const d = await native('/balance', {}, { timeoutMs: 15000 }); return { amount: Number(d.balance), frozen: Number(d.frozen) || 0, unit: 'cr Guagu' }; } catch { return null; }
+async function balance() {
+  try { const d = await native('/balance', {}, { timeoutMs: 15000 }); return { amount: Number(d.balance), frozen: Number(d.frozen) || 0, unit: `cr ${label}` }; } catch { return null; }
 }
-export async function test() {
+async function test() {
   const r = await catalog();
   if (!r.ok) return { ok: false, message: r.error };
   return { ok: true, message: `${r.models.filter((m) => m.kind === 'image').length} modèles image · ${r.models.filter((m) => m.kind === 'video').length} vidéo · solde ${r.balance ? r.balance.amount : '?'} cr` };
 }
-export default { name: 'guagu', label: 'Guagu', catalog, image, video, test, balance, precheck };
+
+const api = { name, label, type, catalog, image, video, test, balance, precheck, frGuagu, uploadReference, needsNative, nativeBody };
+return api;
+}
+
+const builtin = createGuaguProvider(() => getSettings().providers.guagu, { name: 'guagu', label: 'Guagu', type: 'guagu', env: 'FKM_GUAGU_KEY', defaultBase: 'https://chen.guagu.cc' });
+export const { catalog, image, video, test, balance, precheck, frGuagu, uploadReference, needsNative, nativeBody } = builtin;
+export default builtin;

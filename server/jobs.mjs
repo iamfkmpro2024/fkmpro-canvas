@@ -12,7 +12,7 @@ import { ensureDuration, toGuaguAssets, toSignedUrls, cleanupJob } from './trans
 
 
 const queue = [];
-const running = { image: 0, video: 0, text: 0 };
+const running = { image: 0, video: 0, text: 0, audio: 0 };
 const controllers = new Map();
 let shuttingDown = false;
 
@@ -21,8 +21,9 @@ export function publicAsset(a) {
 }
 export function publicJob(j) {
   const outputs = (j.outputs || []).map((id) => { try { return publicAsset(getAsset(id)); } catch { return { id, missing: true }; } });
-  const { idem, system, ...rest } = j;
-  return { ...rest, outputs };
+  const { idem, system, quote, ...rest } = j;
+  const q = quote ? { id: quote.id, maximum: quote.maximum, currency: quote.currency, expiresAt: quote.expiresAt, mode: quote.mode } : undefined;
+  return { ...rest, ...(q ? { quote: q } : {}), outputs, providerType: PROVIDERS[j.provider]?.type || '' };
 }
 
 export function estimateCost(model, params, items = []) {
@@ -30,8 +31,13 @@ export function estimateCost(model, params, items = []) {
   if (!p) return null;
   if (p.per === 'tokens' || p.amount === null || p.amount === undefined) return { amount: null, unit: p.unit || 'cr', label: 'facturé au token' };
   if (model.kind === 'video') {
-    const v = videoCost(model, params.seconds || 5, items);
+    const v = videoCost(model, params.seconds || 5, items, params.resolution);
     return { amount: v.amount, unit: p.unit || 'cr', provider: model.provider, ...(v.refSec ? { refVideoSeconds: v.refSec } : {}), ...(v.unknownRefSurcharge && items.some((i) => i.kind === 'video') ? { note: 'les vidéos de référence sont facturées en plus par ce palier (montant non publié)' } : {}) };
+  }
+  if (model.kind === 'audio') {
+    if (p.per === '1000chars') return { amount: null, unit: p.unit || '$', provider: model.provider, label: 'devis Wivy requis (au nombre de caractères)' };
+    if (p.per === 'second') { const sec = Number(params.seconds) || 5; return { amount: Math.round(p.amount * sec * 1000) / 1000, unit: p.unit || '$', provider: model.provider }; }
+    return { amount: Math.round(p.amount * 1000) / 1000, unit: p.unit || '$', provider: model.provider };
   }
   let amount = p.amount;
   if (model.kind === 'image') amount = (p.tiers?.[params.resolution] ?? p.amount) * (params.count || 1);
@@ -67,6 +73,17 @@ async function planVideo(model, input, params, prompt) {
   const warnings = [...chk.warnings, ...(comp.unknown.length ? [`Mention${comp.unknown.length > 1 ? 's' : ''} sans fichier relié : ${comp.unknown.join(', ')} (laissée${comp.unknown.length > 1 ? 's' : ''} telle${comp.unknown.length > 1 ? 's' : ''} quelle${comp.unknown.length > 1 ? 's' : ''}).`] : [])];
   return { items: comp.ordered, errors, warnings, infos: chk.infos, finalPrompt: comp.prompt, counts: chk.counts, estimate: estimateCost(model, params, comp.ordered), transport: caps.refs?.transport || null, citation: citationFormat(caps) };
 }
+// Everything decided before an audio clip is sent: references checked against the model's real caps,
+// prompt length, cost estimate. Wivy audio modes take their references in dedicated fields (audio_id / video_id).
+async function planAudio(model, input, params, prompt) {
+  const items = await resolveItems(input.refs);
+  const caps = model.caps || {};
+  const chk = checkRefs({ caps, label: model.label, items, seconds: params.seconds, storageReady: !!storageConfig(), strictDurations: true });
+  const errors = [...chk.errors];
+  if (caps.promptMax && prompt.length > caps.promptMax) errors.push(`Texte trop long pour ${model.label} : ${prompt.length} caractères, ${caps.promptMax} au plus.`);
+  if (caps.requiresPrompt !== false && !String(prompt || '').trim()) errors.push(`Écris un texte (script, description ou consigne) pour ${model.label}.`);
+  return { items: chk.items, errors, warnings: [], infos: chk.infos, finalPrompt: prompt, counts: chk.counts, estimate: estimateCost(model, params, chk.items), transport: caps.refs?.transport || null, citation: null };
+}
 const blocked = (errors) => new HttpError(400, errors.length === 1 ? errors[0] : `Génération bloquée (${errors.length} problèmes) :\n• ${errors.join('\n• ')}`, { errors });
 
 function sanitizeParams(kind, caps, p = {}) {
@@ -75,13 +92,31 @@ function sanitizeParams(kind, caps, p = {}) {
     out.ratio = caps.ratios?.includes(p.ratio) ? p.ratio : caps.ratios?.[0] || '1:1';
     out.resolution = caps.resolutions?.includes(p.resolution) ? p.resolution : caps.resolutions?.[0] || '1K';
   }
-  if (kind === 'image') { const c = Number(p.count) || 1; out.count = (caps.counts || [1]).includes(c) ? c : 1; }
+  if (kind === 'image') { const c = Number(p.count) || 1; const choices = caps.counts || [1]; out.count = choices.includes(c) ? c : (choices[0] || 1); }
   if (kind === 'video') {
     const sec = caps.seconds || { min: 5, max: 10, def: 5 };
     let s = Math.round(Number(p.seconds) || sec.def);
     if (sec.options) s = sec.options.includes(s) ? s : sec.def;
     else { s = Math.max(sec.min, Math.min(sec.max, s)); if (sec.exclude?.includes(s)) s += 1; }
     out.seconds = s;
+  }
+  if (kind === 'audio') {
+    if (Array.isArray(caps.voices) && caps.voices.length) out.voice = caps.voices.includes(p.voice) ? p.voice : (caps.defaultVoice || caps.voices[0]);
+    if (caps.seconds) {
+      const sec = caps.seconds;
+      let s = Number.isFinite(Number(p.seconds)) ? Number(p.seconds) : (sec.def ?? 5);
+      if (sec.options?.length) s = sec.options.includes(s) ? s : sec.def;
+      else {
+        s = Math.max(sec.min ?? 0.5, Math.min(sec.max ?? 60, s));
+        const step = Number(sec.step) || 1;
+        s = Math.round(s / step) * step;
+        s = Math.max(sec.min ?? 0.5, Math.min(sec.max ?? 60, s));
+      }
+      out.seconds = s;
+    }
+    if (caps.instrumental) out.instrumental = !!p.instrumental;
+    if (caps.loop) out.loop = !!p.loop;
+    if (Array.isArray(caps.targetLanguages) && caps.targetLanguages.length) out.targetLang = caps.targetLanguages.includes(p.targetLang) ? p.targetLang : (caps.defaultTargetLang || caps.targetLanguages[0]);
   }
   return out;
 }
@@ -98,13 +133,14 @@ export function createJob(input) {
 }
 async function createJobOnce(input) {
   const kind = input?.kind;
-  if (!['image', 'video', 'text'].includes(kind)) throw new HttpError(400, 'Type de génération inconnu');
+  if (!['image', 'video', 'text', 'audio'].includes(kind)) throw new HttpError(400, 'Type de génération inconnu');
   const model = await findModel(String(input.modelId || ''));
   if (!model) throw new HttpError(400, 'Modèle indisponible — actualise le catalogue ou choisis-en un autre.');
-  if (model.kind !== kind) throw new HttpError(400, `Ce modèle produit du ${model.kind === 'image' ? 'contenu image' : model.kind}, pas du ${kind}.`);
+  const KIND_WHAT = { image: 'des images', video: 'des vidéos', text: 'du texte', audio: 'de l’audio' };
+  if (model.kind !== kind) throw new HttpError(400, `Ce modèle produit ${KIND_WHAT[model.kind] || model.kind}, pas ${KIND_WHAT[kind] || kind}.`);
   if (model.disabled) throw new HttpError(400, 'Ce modèle est en pause chez le fournisseur.');
   const prompt = String(input.prompt || '').trim();
-  if (!prompt) throw new HttpError(400, 'Écris une consigne (prompt) avant de générer.');
+  if (!prompt && !(kind === 'audio' && model.caps?.requiresPrompt === false)) throw new HttpError(400, kind === 'audio' ? 'Écris le texte à générer (script, description ou consigne) avant de lancer.' : 'Écris une consigne (prompt) avant de générer.');
   if (prompt.length > 20000) throw new HttpError(400, 'Consigne trop longue (20 000 caractères max).');
   // The same click sent twice (network retry, double submit) must not pay twice.
   const clientRequestId = typeof input.clientRequestId === 'string' ? input.clientRequestId.slice(0, 80) : null;
@@ -114,15 +150,18 @@ async function createJobOnce(input) {
   if (kind === 'video') {
     plan = await planVideo(model, input, params, prompt);
     if (plan.errors.length) throw blocked(plan.errors); // never pay for a generation that would ignore connected references
+  } else if (kind === 'audio') {
+    plan = await planAudio(model, input, params, prompt);
+    if (plan.errors.length) throw blocked(plan.errors);
   }
   const refs = plan ? plan.items.map((i) => i.assetId) : [...new Set((Array.isArray(input.refs) ? input.refs : []).map((r) => (typeof r === 'string' ? r : r?.assetId)).filter(isSafeId))].slice(0, 30);
   const refAssets = refs.map((id) => getAsset(id)); // 404 if a reference file was deleted
-  if (kind !== 'video') {
+  if (kind !== 'video' && kind !== 'audio') {
     const other = [...new Set(refAssets.filter((a) => a.kind !== 'image').map((a) => (a.kind === 'video' ? 'vidéo' : 'audio')))];
-    if (other.length) throw new HttpError(400, `Les références ${other.join(' et ')} ne servent qu’aux nœuds vidéo : détache-les de ce nœud (seules les images servent de référence ici).`);
+    if (other.length) throw new HttpError(400, `Les références ${other.join(' et ')} ne servent qu’aux nœuds vidéo ou audio : détache-les de ce nœud (seules les images servent de référence ici).`);
   }
   const nImg = refAssets.filter((a) => a.kind === 'image').length;
-  if (kind !== 'video' && model.caps?.requiresImage && !nImg) throw new HttpError(400, `${model.label} exige une image de départ : relie un nœud image.`);
+  if (kind !== 'video' && kind !== 'audio' && model.caps?.requiresImage && !nImg) throw new HttpError(400, `${model.label} exige une image de départ : relie un nœud image.`);
   if (kind === 'text') {
     if (nImg && !model.caps?.vision) throw new HttpError(400, `${model.label} ne lit pas les images : détache les images reliées ou choisis un autre modèle.`);
     if (nImg > 6) throw new HttpError(400, `Au plus 6 images peuvent être lues par le modèle texte (${nImg} reliées).`);
@@ -131,30 +170,73 @@ async function createJobOnce(input) {
     if (nImg > max) throw new HttpError(400, max === 0 ? `${model.label} ne prend pas d’image de référence : détache les images reliées.` : `${model.label} accepte au plus ${max} image${max > 1 ? 's' : ''} de référence (${nImg} reliées) : détaches-en ${nImg - max}.`);
   }
   // Fail closed on spending: above the threshold, or a video whose price is unknown, needs an explicit confirmation.
-  const estimate = plan ? plan.estimate : estimateCost(model, params);
-  const unknownPrice = !estimate || estimate.amount === null || estimate.amount === undefined;
-  const threshold = getSettings().confirmAbove ?? 1;
-  const needsConfirm = model.provider !== 'demo' && (unknownPrice ? kind !== 'text' : estimate.amount > 0 && estimate.amount >= threshold);
-  if (needsConfirm && input.confirmed !== true) {
-    throw new HttpError(409, unknownPrice ? `Prix inconnu pour ${model.label} : ${kind === 'video' ? 'une vidéo coûte souvent plusieurs crédits' : 'chaque image est facturée'}. Lancer quand même ?` : `${model.label} — coût estimé ${estimate.amount} cr${estimate.note ? ` (${estimate.note})` : ''}. Lancer ?`);
-  }
-  // The amount the user saw and confirmed: the server's own estimate must not be higher (durations rounded,
-  // reference-video surcharge…). Otherwise ask again with the real amount.
-  const seen = Number(input.confirmedCost);
-  if (input.confirmed === true && model.provider !== 'demo' && !unknownPrice && Number.isFinite(seen) && input.confirmedCost !== null && estimate.amount > seen + Math.max(0.01, seen * 0.02)) {
-    throw new HttpError(409, `${model.label} — le coût réel est ${estimate.amount} cr${estimate.note ? ` (${estimate.note})` : ''}, plus que les ${seen} cr affichés. Lancer quand même ?`);
+  // Wivy is different: a free quote gives the exact maximum, which must be accepted as-is (no debit without it).
+  const provider = PROVIDERS[model.provider];
+  const isWivy = provider?.type === 'wivy';
+  let estimate = plan ? plan.estimate : estimateCost(model, params);
+  let wivyTicket = null;
+  if (isWivy) {
+    if (!provider.quotePlan) throw new HttpError(400, 'Wivy : devis indisponible pour ce fournisseur.');
+    wivyTicket = input.quoteToken ? provider.lookupQuote(String(input.quoteToken)) : null;
+    if (!wivyTicket) throw new HttpError(409, 'Devis Wivy requis ou expiré : relance la génération pour obtenir un nouveau devis gratuit.');
+    if (wivyTicket.claimed) throw new HttpError(409, 'Ce devis Wivy a déjà été utilisé — relance la génération pour obtenir un nouveau devis.');
+    const sameRefs = JSON.stringify(wivyTicket.refs) === JSON.stringify(plan.items.map((i) => i.assetId));
+    if ((wivyTicket.kind && wivyTicket.kind !== kind) || wivyTicket.modelKey !== model.id || wivyTicket.finalPrompt !== plan.finalPrompt || JSON.stringify(wivyTicket.params) !== JSON.stringify(params) || !sameRefs) {
+      throw new HttpError(409, 'Le devis Wivy ne correspond plus à cette requête (prompt, réglages ou références modifiés) : relance la génération pour obtenir un nouveau devis.');
+    }
+    const maxNum = Number(wivyTicket.maximum);
+    const curSym = wivyTicket.currency === 'USD' ? '$' : (wivyTicket.currency || '$');
+    const maxTxt = `${maxNum.toFixed(2).replace('.', ',')} ${curSym}`;
+    if (input.confirmed !== true) throw new HttpError(409, `Wivy — devis maximum ${maxTxt}. Confirme ce montant pour lancer la génération.`);
+    const seenW = Number(input.confirmedCost);
+    if (!Number.isFinite(seenW) || Math.abs(seenW - maxNum) > 1e-9) throw new HttpError(409, `Wivy — le devis maximum est ${maxTxt} : confirme exactement ce montant.`);
+    estimate = { amount: Math.round(maxNum * 1e6) / 1e6, unit: '$', provider: model.provider, label: `${maxTxt} (devis maximum)`, quote: true };
+  } else {
+    const unknownPrice = !estimate || estimate.amount === null || estimate.amount === undefined;
+    const threshold = getSettings().confirmAbove ?? 1;
+    const needsConfirm = model.provider !== 'demo' && (unknownPrice ? kind !== 'text' : estimate.amount > 0 && estimate.amount >= threshold);
+    if (needsConfirm && input.confirmed !== true) {
+      throw new HttpError(409, unknownPrice ? `Prix inconnu pour ${model.label} : ${kind === 'video' ? 'une vidéo coûte souvent plusieurs crédits' : 'chaque image est facturée'}. Lancer quand même ?` : `${model.label} — coût estimé ${estimate.amount} cr${estimate.note ? ` (${estimate.note})` : ''}. Lancer ?`);
+    }
+    // The amount the user saw and confirmed: the server's own estimate must not be higher (durations rounded,
+    // reference-video surcharge…). Otherwise ask again with the real amount.
+    const seen = Number(input.confirmedCost);
+    if (input.confirmed === true && model.provider !== 'demo' && !unknownPrice && Number.isFinite(seen) && input.confirmedCost !== null && estimate.amount > seen + Math.max(0.01, seen * 0.02)) {
+      throw new HttpError(409, `${model.label} — le coût réel est ${estimate.amount} cr${estimate.note ? ` (${estimate.note})` : ''}, plus que les ${seen} cr affichés. Lancer quand même ?`);
+    }
   }
   const job = {
     id: newId('job'), kind, provider: model.provider, model: model.model, modelId: model.id, modelLabel: model.label,
     prompt, system: typeof input.system === 'string' && input.system.trim() ? input.system.slice(0, 8000) : kind === 'text' ? SYS.text : undefined, mode: input.mode || undefined,
     params, refs, ...(plan ? { items: plan.items, finalPrompt: plan.finalPrompt, warnings: plan.warnings.length ? plan.warnings : undefined } : {}), clientRequestId: clientRequestId || undefined, canvasId: isSafeId(input.canvasId) ? input.canvasId : null, nodeId: typeof input.nodeId === 'string' ? input.nodeId.slice(0, 80) : null,
+    ...(wivyTicket ? { quote: { id: wivyTicket.quoteId, maximum: wivyTicket.maximum, estimate: wivyTicket.estimate, currency: wivyTicket.currency, expiresAt: wivyTicket.expiresAt, mode: wivyTicket.mode, input: wivyTicket.input } } : {}),
     status: 'queued', progress: 0, statusText: 'En file d’attente', error: null, outputs: [], text: null,
     estimate, remoteId: null, idem: uuid(), createdAt: Date.now(),
   };
+  if (wivyTicket && !provider.claimQuote(wivyTicket.token)) throw new HttpError(409, 'Ce devis Wivy a déjà été utilisé — relance la génération pour obtenir un nouveau devis.');
   try { putJob(job, { now: true }); } catch (e) { throw new HttpError(500, `Enregistrement impossible (${scrub(e.message)}) : rien n’a été lancé.`); }
   queue.push(job.id);
   pump();
   return publicJob(job);
+}
+
+// Free preflight quote for providers that price per exact input (Wivy): validates the request, uploads
+// references and returns the exact maximum without creating a job or charging anything.
+export async function quoteJob(providerName, input = {}) {
+  const model = await findModel(String(input.modelId || ''));
+  if (!model) throw new HttpError(400, 'Modèle indisponible — actualise le catalogue ou choisis-en un autre.');
+  if (model.provider !== providerName) throw new HttpError(400, 'Ce modèle n’appartient pas à cette API.');
+  const prov = PROVIDERS[model.provider];
+  if (!prov?.quotePlan) throw new HttpError(400, `${prov?.label || providerName} ne propose pas de devis.`);
+  if (model.kind !== 'video' && model.kind !== 'audio') throw new HttpError(400, `${model.label} : devis indisponible pour ce type de modèle.`);
+  if (model.disabled) throw new HttpError(400, 'Ce modèle est en pause chez le fournisseur.');
+  const prompt = String(input.prompt || '').trim();
+  if (!prompt && !(model.kind === 'audio' && model.caps?.requiresPrompt === false)) throw new HttpError(400, 'Écris une consigne (prompt) avant de demander un devis.');
+  if (prompt.length > 20000) throw new HttpError(400, 'Consigne trop longue (20 000 caractères max).');
+  const params = sanitizeParams(model.kind, model.caps || {}, input.params);
+  const plan = model.kind === 'audio' ? await planAudio(model, input, params, prompt) : await planVideo(model, input, params, prompt);
+  if (plan.errors.length) throw blocked(plan.errors);
+  return prov.quotePlan({ model, prompt, params, items: plan.items, finalPrompt: plan.finalPrompt });
 }
 
 function pump() {
@@ -167,7 +249,9 @@ function pump() {
 }
 
 function fallbackModel(job) { // when the catalog is unreachable while resuming a job
-  const caps = job.provider === 'goodapi' ? (job.kind === 'video' ? goodapiVideoCaps(job.model) : goodapiImageCaps(job.model)) : { ratios: ['16:9', '9:16'], resolutions: ['720p'], seconds: { def: 5 } };
+  if (job.kind === 'audio') return { id: job.modelId, provider: job.provider, model: job.model, label: job.modelLabel, kind: 'audio', caps: {}, keyRole: 'audio' };
+  const pt = PROVIDERS[job.provider]?.type || (job.provider === 'goodapi' ? 'goodapi' : 'guagu');
+  const caps = pt === 'goodapi' ? (job.kind === 'video' ? goodapiVideoCaps(job.model) : goodapiImageCaps(job.model)) : { ratios: ['16:9', '9:16'], resolutions: ['720p'], seconds: { def: 5 } };
   return { id: job.modelId, provider: job.provider, model: job.model, label: job.modelLabel, kind: job.kind, caps, keyRole: job.kind };
 }
 
@@ -184,7 +268,7 @@ async function run(job) {
     const provider = PROVIDERS[job.provider];
     if (!provider?.[job.kind]) throw new Error(`${provider?.label || job.provider} ne gère pas ce type de génération.`);
     const refs = [];
-    if (job.kind !== 'video') { // image / text jobs: images only, loaded now (huge ones as a 2048 px copy)
+    if (job.kind === 'image' || job.kind === 'text') { // image / text jobs: images only, loaded now (huge ones as a 2048 px copy)
       for (const a of job.refs.map((id) => getAsset(id)).filter((x) => x.kind === 'image')) refs.push({ id: a.id, kind: a.kind, name: a.name, ...(await referenceBytes(a, assetPath(a), ctrl.signal)) });
     }
     // Videos: references in the order sent, transported the way the provider demands (see transport.mjs).
@@ -204,7 +288,10 @@ async function run(job) {
       const created = bufs.map((buf, i) => addAsset(buf, { name: `${base}-${i + 1}`, origin: 'generated', canvasId: job.canvasId, jobId: job.id, prompt: job.prompt, model: job.modelLabel }));
       job.outputs = created.map((a) => a.id);
       flushAssets(); // the index lists the new files before the job says 'done'
-      for (const a of created) ensureThumb(a, assetPath(a)).catch(() => {}); // ready before the UI asks
+      for (const a of created) {
+        if (a.kind === 'audio') await ensureDuration(a).catch(() => {}); // duration known for the player and later reference limits
+        else ensureThumb(a, assetPath(a)).catch(() => {}); // ready before the UI asks
+      }
     }
     job.status = 'done'; job.progress = 100; job.statusText = '';
   } catch (e) {
@@ -233,12 +320,13 @@ export async function previewJob(input) {
   const params = sanitizeParams('video', model.caps || {}, input.params);
   const plan = await planVideo(model, input, params, prompt);
   const out = { ok: !plan.errors.length, model: { id: model.id, label: model.label, provider: model.provider }, params, ...plan };
-  if (input.deep && out.ok && model.provider === 'guagu' && PROVIDERS.guagu.precheck && plan.items.length) {
+  const prov = PROVIDERS[model.provider];
+  if (input.deep && out.ok && prov?.precheck && plan.items.length) {
     const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(new Error('délai dépassé')), 180000);
     try {
       const fake = { model: model.model, params, finalPrompt: plan.finalPrompt, prompt };
       const ctx = { signal: ctrl.signal, model, items: plan.items, update() {}, guaguAssets: (upload) => toGuaguAssets(plan.items, { upload, signal: ctrl.signal }) };
-      out.providerCheck = await PROVIDERS.guagu.precheck(fake, ctx);
+      out.providerCheck = await prov.precheck(fake, ctx);
     } catch (e) { out.providerCheck = { ok: false, message: scrub(e.message) }; } finally { clearTimeout(timer); }
   }
   return out;
@@ -257,7 +345,8 @@ export function retryCheck(id) { // re-follow a video whose tracking stopped (ta
   const job = getJob(id);
   if (!job) throw new HttpError(404, 'Génération introuvable');
   // A provider task id to follow, or a Guagu order (idempotent key: the same order is found or recreated once).
-  if (job.status !== 'error' || !(job.remoteId || (job.provider === 'guagu' && job.idem))) throw new HttpError(400, 'Rien à reprendre pour cette génération.');
+  const prov = PROVIDERS[job.provider];
+  if (job.status !== 'error' || !(job.remoteId || (['guagu', 'zhiying', 'upup'].includes(prov?.type) && job.idem))) throw new HttpError(400, 'Rien à reprendre pour cette génération.');
   job.status = 'queued'; job.error = null; job.statusText = 'Reprise du suivi…'; job.resumed = true;
   putJob(job, { now: true }); queue.push(job.id); pump();
   return publicJob(job);
@@ -269,9 +358,11 @@ export function resumeJobs() {
     if (job.status === 'queued') { queue.push(job.id); continue; }
     if (job.status !== 'running') continue;
     if (job.kind === 'video' && job.remoteId) { job.status = 'queued'; queue.push(job.id); continue; }
-    if (job.provider === 'guagu' || job.provider === 'demo') { job.status = 'queued'; job.progress = 0; job.resumed = true; queue.push(job.id); continue; } // Guagu is idempotent: same key = same order
+    const pt = PROVIDERS[job.provider]?.type || (job.provider === 'demo' ? 'demo' : '');
+    if (job.remoteId) { job.status = 'queued'; queue.push(job.id); continue; }
+    if (pt === 'guagu' || pt === 'demo' || pt === 'zhiying' || pt === 'upup') { job.status = 'queued'; job.progress = 0; job.resumed = true; queue.push(job.id); continue; } // idempotent provider keys: same key = same order/task
     job.status = 'error'; job.finishedAt = Date.now();
-    job.error = 'Interrompu : l’application a été fermée pendant la génération. GoodAPI a peut-être déjà facturé ce résultat : vérifie ton historique d’utilisation GoodAPI avant de relancer.';
+    job.error = `Interrompu : l’application a été fermée pendant la génération. ${job.modelLabel || job.provider} a peut-être déjà facturé ce résultat : vérifie ton historique d’utilisation avant de relancer.`;
     putJob(job);
   }
   setTimeout(pump, 1500);

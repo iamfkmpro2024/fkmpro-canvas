@@ -12,7 +12,17 @@ export default function CreditOptimizer({ open, onClose, catalog, settings, node
   const [bal, setBal] = useState(null); const [loading, setLoading] = useState(false);
   const load = () => { setLoading(true); API.balances().then(setBal).catch(() => setBal(null)).finally(() => setLoading(false)); };
   useEffect(() => { if (open) load(); }, [open]);
-  const balanceOf = (p) => (p === 'guagu' ? bal?.guagu?.amount : p === 'goodapi' ? bal?.goodapi?.amount : p === 'demo' ? Infinity : null);
+  const provs = useMemo(() => { const map = new Map(); for (const m of modelsFor(catalog, 'video')) map.set(m.provider, m.providerLabel || m.provider); return [...map.entries()].map(([value, label]) => ({ value, label })); }, [catalog]);
+  const provLabel = (id) => provs.find((p) => p.value === id)?.label || id;
+  const balanceOf = (p) => {
+    if (p === 'demo') return Infinity;
+    const e = Array.isArray(bal?.providers) ? bal.providers.find((x) => x.id === p) : null;
+    if (e) return e.amount ?? null;
+    if (p === 'guagu') return bal?.guagu?.amount ?? null;
+    if (p === 'goodapi') return bal?.goodapi?.amount ?? null;
+    return null;
+  };
+  const balanceList = Array.isArray(bal?.providers) ? bal.providers : (bal ? [{ id: 'guagu', label: 'Guagu', amount: bal.guagu?.amount ?? null, frozen: bal.guagu?.frozen || 0 }, { id: 'goodapi', label: 'GoodAPI', amount: bal.goodapi?.amount ?? null, frozen: 0 }] : []);
 
   const plans = useMemo(() => {
     const fake = refSec > 0 ? [{ assetId: 'ref', kind: 'video', duration: refSec }] : [];
@@ -43,15 +53,14 @@ export default function CreditOptimizer({ open, onClose, catalog, settings, node
     <Modal open={open} onClose={onClose} title="Optimiseur de crédits" subtitle="Découpage d’un film par modèle, coût de ce canevas, solde avant et après — calcul local, gratuit" width={1100} bodyClass="flush">
       <div className="opt">
         <div className="opt-bal">
-          <span>Solde Guagu : <b>{bal?.guagu ? `${fmtNum(bal.guagu.amount)} cr` : '—'}</b>{bal?.guagu?.frozen ? <i className="muted"> (gelé {fmtNum(bal.guagu.frozen)})</i> : null}</span>
-          <span>Solde GoodAPI : <b>{bal?.goodapi ? `${fmtNum(bal.goodapi.amount)} cr` : '—'}</b></span>
+          {balanceList.map((b) => <span key={b.id}>Solde {b.label || b.id} : <b>{b.amount != null ? `${fmtNum(b.amount)} cr` : '—'}</b>{b.frozen ? <i className="muted"> (gelé {fmtNum(b.frozen)})</i> : null}</span>)}
           <button type="button" className="btn ghost small" onClick={load} disabled={loading}>{loading ? <Spinner size={13} /> : <RefreshCw size={13} />}Actualiser</button>
         </div>
         <h3>Découper un film</h3>
         <div className="row gap12 wrap opt-in">
           <label className="vt-in">Durée totale <input className="input num" type="number" min="1" max="3600" value={total} onChange={(e) => setTotal(e.target.value)} /> s</label>
           <label className="vt-in">Vidéo de référence par scène <input className="input num" type="number" min="0" max="45" value={refSec} onChange={(e) => setRefSec(Number(e.target.value))} /> s</label>
-          <Segmented small value={prov} onChange={setProv} options={[{ value: 'all', label: 'Tous' }, { value: 'guagu', label: 'Guagu' }, { value: 'goodapi', label: 'GoodAPI' }]} />
+          <Segmented small value={prov} onChange={setProv} options={[{ value: 'all', label: 'Tous' }, ...provs.filter((p) => p.value !== 'demo')]} />
         </div>
         <div className="caps-scroll nowheel opt-table">
           <table className="caps-table">
@@ -82,7 +91,7 @@ export default function CreditOptimizer({ open, onClose, catalog, settings, node
             </table>
           </div>
         )}
-        {Object.keys(byProv).length > 0 && <div className="opt-sum">{Object.entries(byProv).map(([p, v]) => { const b = balanceOf(p); return <span key={p}>{p === 'guagu' ? 'Guagu' : 'GoodAPI'} : <b>{fmtNum(Math.round(v * 1000) / 1000)} cr</b> à dépenser{Number.isFinite(b) ? <> · solde après : <b className={cx(b - v < 0 && 'warn-t')}>{fmtNum(Math.round((b - v) * 100) / 100)} cr</b></> : null}</span>; })}</div>}
+        {Object.keys(byProv).length > 0 && <div className="opt-sum">{Object.entries(byProv).map(([p, v]) => { const b = balanceOf(p); return <span key={p}>{provLabel(p)} : <b>{fmtNum(Math.round(v * 1000) / 1000)} cr</b> à dépenser{Number.isFinite(b) ? <> · solde après : <b className={cx(b - v < 0 && 'warn-t')}>{fmtNum(Math.round((b - v) * 100) / 100)} cr</b></> : null}</span>; })}</div>}
         <div className="opt-safe"><ShieldCheck size={15} /><div>Pas de double débit : une génération par nœud à la fois, identifiant de requête unique (un double clic ou une reprise réseau renvoie la même génération), clé d’idempotence Guagu (une commande perdue est retrouvée, jamais recréée), et chez GoodAPI (sans clé d’idempotence) contrôle du débit du jeton après une coupure avant de dire s’il faut relancer.</div></div>
         <div className="opt-note muted tiny"><AlertTriangle size={12} /> Les prix « à la seconde » marqués « déduit » ne sont pas écrits par Guagu : ils sont déduits du prix unitaire (moins de 1,5 cr). Le prix final fait foi chez le fournisseur.</div>
       </div>

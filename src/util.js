@@ -5,6 +5,8 @@ export const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 const nf = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 3 });
 export const fmtNum = (n) => nf.format(n);
+export const currencyText = (unit) => (unit === '$' || /^usd$/i.test(String(unit || '')) ? '$' : /^pts?$/i.test(String(unit || '')) ? 'pts' : 'cr');
+export const fmtMoney = (amount, unit = 'cr') => `${fmtNum(amount)} ${currencyText(unit)}`;
 export function fmtBytes(b) {
   if (!b && b !== 0) return '';
   const u = ['o', 'Ko', 'Mo', 'Go', 'To']; let i = 0; let v = b;
@@ -32,7 +34,7 @@ export function relTime(t) {
 }
 
 // ---------------------------------------------------------------- models
-export function allModels(catalog) { return catalog ? [...catalog.image, ...catalog.video, ...catalog.text] : []; }
+export function allModels(catalog) { return catalog ? [...catalog.image, ...catalog.video, ...catalog.text, ...(catalog.audio || [])] : []; }
 export function modelsFor(catalog, kind) { return (catalog?.[kind] || []).filter((m) => !m.disabled); }
 export function findModel(catalog, id) { return allModels(catalog).find((m) => m.id === id) || null; }
 export function pickModel(catalog, kind, wanted, defaults) {
@@ -44,13 +46,28 @@ export function defaultParams(kind, model, prev = {}) {
   if (kind === 'image') return {
     ratio: caps.ratios?.includes(prev.ratio) ? prev.ratio : caps.ratios?.includes('16:9') ? '16:9' : caps.ratios?.[0] || '1:1',
     resolution: caps.resolutions?.includes(prev.resolution) ? prev.resolution : caps.resolutions?.includes('2K') ? '2K' : caps.resolutions?.[0] || '1K',
-    count: caps.counts?.includes(prev.count) ? prev.count : 1,
+    count: caps.counts?.includes(prev.count) ? prev.count : (caps.counts?.[0] || 1),
   };
   if (kind === 'video') {
     const sec = caps.seconds || { def: 5 };
     let s = Number(prev.seconds) || sec.def;
     if (sec.options) s = sec.options.includes(s) ? s : sec.def; else s = clamp(s, sec.min ?? 1, sec.max ?? 30);
     return { ratio: caps.ratios?.includes(prev.ratio) ? prev.ratio : caps.ratios?.[0] || '16:9', resolution: caps.resolutions?.[0] || '720p', seconds: s };
+  }
+  if (kind === 'audio') {
+    const out = {};
+    if (Array.isArray(caps.voices) && caps.voices.length) out.voice = caps.voices.includes(prev.voice) ? prev.voice : (caps.defaultVoice || caps.voices[0]);
+    if (caps.seconds) {
+      const sec = caps.seconds; let s = Number(prev.seconds);
+      if (!Number.isFinite(s)) s = sec.def ?? 5;
+      if (sec.options?.length) s = sec.options.includes(s) ? s : sec.def;
+      else { const step = Number(sec.step) || 1; s = clamp(s, sec.min ?? 0.5, sec.max ?? 60); s = Math.round(s / step) * step; s = clamp(s, sec.min ?? 0.5, sec.max ?? 60); }
+      out.seconds = s;
+    }
+    if (caps.instrumental) out.instrumental = !!prev.instrumental;
+    if (caps.loop) out.loop = !!prev.loop;
+    if (Array.isArray(caps.targetLanguages) && caps.targetLanguages.length) out.targetLang = caps.targetLanguages.includes(prev.targetLang) ? prev.targetLang : (caps.defaultTargetLang || caps.targetLanguages[0]);
+    return out;
   }
   return {};
 }
@@ -62,21 +79,29 @@ export function estimate(model, params = {}) {
   if (p.amount === null || p.amount === undefined) return { amount: null, label: 'prix inconnu' };
   let a = p.amount;
   if (model.kind === 'image') a = (p.tiers?.[params.resolution] ?? p.amount) * (params.count || 1);
-  if (model.kind === 'video' && p.per === 'second') a = p.amount * (params.seconds || 5);
+  if (model.kind === 'video') {
+    const unit = p.tiers?.[params.resolution] ?? p.amount;
+    a = p.per === 'second' ? unit * (params.seconds || 5) : unit;
+  }
+  if (model.kind === 'audio') {
+    if (p.per === '1000chars') return { amount: null, unit: p.unit || '$', label: `${fmtMoney(p.amount, p.unit || '$')} / 1000 car.`, rate: true };
+    if (p.per === 'second') { const sec = Number(params.seconds) || 5; a = p.amount * sec; }
+  }
   a = Math.round(a * 1000) / 1000;
-  return { amount: a, label: `${fmtNum(a)} cr` };
+  return { amount: a, unit: p.unit || 'cr', label: fmtMoney(a, p.unit) };
 }
 export function priceLabel(m) {
   if (!m?.price) return '';
   if (m.provider === 'demo') return 'gratuit';
   if (m.price.per === 'tokens') return 'au token';
   if (m.price.amount == null) return 'prix inconnu';
-  const per = { image: '/image', call: m.kind === 'video' ? '/clip' : '/appel', second: '/s' }[m.price.per] || '';
-  return `${fmtNum(m.price.amount)} cr${per}`;
+  const per = { image: '/image', call: m.kind === 'video' ? '/clip' : m.kind === 'audio' ? '/audio' : '/appel', second: '/s', '1000chars': '/1000 car.' }[m.price.per] || '';
+  return `${fmtMoney(m.price.amount, m.price.unit)}${per}`;
 }
 export function specLabel(kind, params = {}) {
   if (kind === 'image') return [params.ratio, params.resolution, `${params.count || 1} image${(params.count || 1) > 1 ? 's' : ''}`].filter(Boolean).join(' · ');
   if (kind === 'video') return [params.ratio, params.resolution, params.seconds ? `${params.seconds} s` : ''].filter(Boolean).join(' · ');
+  if (kind === 'audio') return [params.voice, params.targetLang ? String(params.targetLang).toUpperCase() : '', params.seconds ? `${params.seconds} s` : '', params.instrumental ? 'instrumental' : '', params.loop ? 'boucle' : ''].filter(Boolean).join(' · ');
   return '';
 }
 

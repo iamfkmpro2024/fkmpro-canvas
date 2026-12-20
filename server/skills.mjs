@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './settings.mjs';
 import { HttpError, writeTextAtomic } from './util.mjs';
-import { SKILL_SLUG_RE, SKILL_LIMITS, checkSkill, parseSkillFile, serializeSkill, skillTokens } from '../src/shared/skills.js';
+import { listZipEntries, readZipEntry } from './zip.mjs';
+import { SKILL_SLUG_RE, SKILL_LIMITS, checkSkill, parseSkillFile, serializeSkill, skillTokens, slugify } from '../src/shared/skills.js';
 
 const DIR = path.join(DATA_DIR, 'skills');
 const TRASH = path.join(DIR, 'corbeille');
@@ -103,6 +104,54 @@ export function deleteSkill(slug) {
   toTrash(slug);
   fs.rmSync(fileOf(slug), { force: true });
   cache.delete(slug);
+}
+
+// ZIP archive -> skill drafts (not saved yet: the caller reviews or creates them).
+// A skill folder (SKILL.md, Claude-style or ours) is preferred; otherwise the .md files at the archive root.
+const ZIP_IGNORED_MD = /^(readme|changelog|licen[cs]e|contributing|security|index)\.md$/i;
+const zipEntryOk = (name) => {
+  if (!name || name.endsWith('/')) return false;
+  const parts = name.split('/');
+  return !parts.some((p) => !p || p === '.' || p === '..' || p.startsWith('.') || p === '__MACOSX');
+};
+export function importSkillsZip(buf) {
+  if (!Buffer.isBuffer(buf) || !buf.length) throw new HttpError(400, 'Fichier ZIP vide.');
+  if (buf.length > SKILL_LIMITS.zip) throw new HttpError(400, 'ZIP trop gros (20 Mo max).');
+  let entries;
+  try { entries = listZipEntries(buf); } catch (e) { throw new HttpError(400, e.message || 'Fichier ZIP invalide.'); }
+  const files = entries.filter((e) => zipEntryOk(e.name));
+  const md = files.filter((e) => /\.(md|markdown)$/i.test(e.name));
+  if (!md.length) throw new HttpError(400, 'Aucun fichier Markdown trouvé dans ce ZIP : ajoute un SKILL.md (ou un .md) au skill.');
+  const base = (n) => n.slice(n.lastIndexOf('/') + 1).toLowerCase();
+  const depth = (n) => n.split('/').length;
+  let chosen = md.filter((e) => base(e.name) === 'skill.md');
+  if (!chosen.length) {
+    const useful = md.filter((e) => !ZIP_IGNORED_MD.test(base(e.name)));
+    const root = useful.filter((e) => depth(e.name) === 1);
+    chosen = root.length ? root : useful.length ? useful : md;
+  }
+  if (chosen.length > 50) throw new HttpError(400, 'Trop de skills dans ce ZIP (50 max).');
+  const out = []; const skipped = [];
+  for (const e of chosen) {
+    let text;
+    try { text = readZipEntry(buf, e, { maxBytes: SKILL_LIMITS.file }).toString('utf8'); }
+    catch (err) { skipped.push(`${e.name} (${err.message})`); continue; }
+    const parts = e.name.split('/').filter(Boolean);
+    const folder = parts.length > 1 ? parts[parts.length - 2] : '';
+    // folder name gives the default slug of a SKILL.md ("mon-skill/SKILL.md" -> /mon-skill), unless front matter has a name
+    const pseudo = base(e.name) === 'skill.md' && folder && !/^skill$/i.test(folder) ? `${folder}.md` : e.name;
+    const p = parseSkillFile(text, pseudo);
+    if (!p.slug) p.slug = slugify(folder) || 'skill-importe';
+    out.push({ slug: p.slug, title: p.title, description: p.description, body: p.body, canvases: p.canvases, warnings: [...p.warnings], path: e.name });
+  }
+  if (!out.length) throw new HttpError(400, `Aucun skill importable dans ce ZIP : ${skipped.join(' · ')}`);
+  const annexes = files.filter((f) => !chosen.includes(f));
+  if (annexes.length) {
+    const names = annexes.slice(0, 3).map((n) => n.name.slice(n.name.lastIndexOf('/') + 1)).join(', ');
+    const note = `${annexes.length} fichier${annexes.length > 1 ? 's' : ''} annexe${annexes.length > 1 ? 's' : ''} du ZIP ignoré${annexes.length > 1 ? 's' : ''} (${names}${annexes.length > 3 ? '…' : ''}) : seuls les SKILL.md / .md sont importés.`;
+    for (const s of out) s.warnings.push(note);
+  }
+  return { skills: out };
 }
 
 // Skills in force for an agent step: tagged in the conversation (kept until removed) + linked to the canvas.
