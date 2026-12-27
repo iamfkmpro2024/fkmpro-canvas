@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react';
-import { Plus, Sparkles, LayoutGrid, History, Library, BookOpen, Settings, Sun, Moon, HardDrive, Bot, Infinity as InfinityIcon } from 'lucide-react';
+import { Plus, Sparkles, LayoutGrid, History, Library, BookOpen, Settings, Sun, Moon, HardDrive, Bot, Infinity as InfinityIcon, ShieldCheck } from 'lucide-react';
 import { useApp, setTheme, toast, setState, getState } from '../store.js';
 import { API } from '../api.js';
 import { go } from '../router.js';
 import { cx, fmtBytes } from '../util.js';
 import CreditWidgets from './CreditWidgets.jsx';
+import AuthMenu from './AuthMenu.jsx';
+import WorkspaceSwitcher from './WorkspaceSwitcher.jsx';
+import { isAdminUser } from '../auth.js';
 
 export async function newCanvas(extra = {}) {
   try { const c = await API.createCanvas({ name: 'Canevas sans titre', ...extra }); go(`/canvas/${c.id}`); }
@@ -39,17 +42,21 @@ const RES = [
 export default function Shell({ route, children }) {
   const [stats, setStats] = useState(null);
   const session = useApp('session');
+  const auth = useApp('auth');
   const agentOpen = useApp('agentOpen');
+  const platformAdmin = auth?.enabled && isAdminUser(auth.user);
   useEffect(() => { API.stats().then(setStats).catch(() => {}); }, [route.name]);
   return (
     <div className={cx('shell', agentOpen && 'agent-open')}>
       <aside className="sidebar">
         <a href="#/" className="sidebar-logo"><Logo /></a>
+        <WorkspaceSwitcher />
         <button type="button" className="btn new-canvas" onClick={() => newCanvas()}><Plus size={18} />Nouveau canevas</button>
         <nav>
           {NAV.map((n) => <a key={n.name} href={`#${n.href}`} className={cx('nav-item', route.name === n.name && 'on')}><n.icon size={18} />{n.label}</a>)}
           <div className="nav-section">Ressources</div>
           {RES.map((n) => <a key={n.name} href={`#${n.href}`} className={cx('nav-item', route.name === n.name && 'on')}><n.icon size={18} />{n.label}</a>)}
+          {platformAdmin && <a href="#/admin" className={cx('nav-item', route.name === 'admin' && 'on')}><ShieldCheck size={18} />Administration</a>}
         </nav>
         <div className="sidebar-foot">
           <div className="storage"><HardDrive size={14} /><span>Stockage local</span><b>{stats ? fmtBytes(stats.storage.bytes) : '…'}</b></div>
@@ -60,6 +67,7 @@ export default function Shell({ route, children }) {
         <header className="topbar">
           <div className="credit-slot"><CreditWidgets /></div>
           <button type="button" className="btn ghost small agent-open-btn" onClick={() => setState({ agentOpen: !getState().agentOpen })}><Bot size={15} />Agent</button>
+          <AuthMenu />
           <ThemeToggle />
         </header>
         <div className="page">{children}</div>

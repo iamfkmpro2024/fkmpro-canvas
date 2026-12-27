@@ -9,6 +9,8 @@ import { useApp, getState, setState, toast, confirmDialog, prefs } from '../stor
 import { Menu, Modal, IconButton } from '../ui.jsx';
 import { Logo, ThemeToggle } from '../shell/Shell.jsx';
 import CreditWidgets from '../shell/CreditWidgets.jsx';
+import AuthMenu from '../shell/AuthMenu.jsx';
+import WorkspaceSwitcher from '../shell/WorkspaceSwitcher.jsx';
 import { cx, uid, clamp, pickModel, defaultParams, estimate, fmtMoney, collectInputs, assemblePrompt, currentOutput, fileKind, download, KIND_LABEL, thumbOf } from '../util.js';
 import { nearestRatio, placeText } from '../presets.js';
 import PresetPanel, { PresetForm } from './PresetPanel.jsx';
@@ -1304,7 +1306,7 @@ export default function Editor({ doc, query }) {
             <span className={cx('save-state', saveState)} data-tip={saveTip} data-tip-pos="bottom"><SaveIcon size={14} className={saveState === 'saving' || saveState === 'dirty' ? 'spin' : ''} /></span>
           </div>
           <div className="credit-slot"><CreditWidgets /></div>
-          <div className="pill tools-right"><ThemeToggle /></div>
+          <div className="pill tools-right"><WorkspaceSwitcher compact /><AuthMenu /><ThemeToggle /></div>
         </header>
 
         {!toolbarHidden ? (

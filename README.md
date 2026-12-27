@@ -66,7 +66,7 @@ Les vidéos GoodAPI avec références demandent des liens HTTPS : configure un *
 ## Documentation
 
 - [Guide d’utilisation](docs/GUIDE.md) — canevas, références, vidéo multimodale, continuité, préréglages, agent, skills, pièces jointes, raccourcis.
-- [Configuration](docs/CONFIGURATION.md) — clés, fournisseurs, stockage privé, dossier de données, port, variables d’environnement, sauvegarde.
+- [Configuration](docs/CONFIGURATION.md) — clés, fournisseurs, stockage privé, dossier de données, port, variables d’environnement, authentification SaaS (Better Auth/PostgreSQL/Resend), espaces de travail, crédits et quotas SaaS, sauvegarde.
 - [Sécurité](SECURITY.md) — ce qui reste sur ton PC, ce que l’agent peut et ne peut pas faire.
 - [Nouveautés](CHANGELOG.md) — ce qui change d’une version à l’autre.
 
@@ -74,15 +74,15 @@ Le Guide est aussi intégré dans l’application (menu **Guide**).
 
 ## Où sont mes données ?
 
-Tout est dans le dossier `data/` à côté de l’application (ou celui indiqué par `FKM_DATA`) : canevas, fichiers générés et importés, historique, fiches, skills (`data/skills/*.md`), conversations de l’agent et `settings.json` (tes paramètres et, si tu les as collées, tes clés). Sauvegarde ce dossier ; **ne le publie jamais** (il est exclu par `.gitignore`).
+Tout est dans le dossier `data/` à côté de l’application (ou celui indiqué par `VIDEOWISE_DATA`, anciennement `FKM_DATA`) : canevas, fichiers générés et importés, historique, fiches, skills (`data/skills/*.md`), conversations de l’agent et `settings.json` (tes paramètres et, si tu les as collées, tes clés). Sauvegarde ce dossier ; **ne le publie jamais** (il est exclu par `.gitignore`).
 
 ## Développement
 
 ```bash
 npm install
-FKM_DEV_ORIGIN=http://localhost:5173 node server.mjs --no-open   # API (port 47700)
+VIDEOWISE_DEV_ORIGIN=http://localhost:5173 node server.mjs --no-open   # API (port 47700)
 npm run dev                                                      # interface Vite (port 5173)
-npm test                                                         # 70 tests hors ligne, sans clé ni crédit
+npm test                                                         # 141 tests hors ligne, sans clé ni crédit
 ```
 
 Structure : `server.mjs` + `server/` (serveur Node sans dépendance : API, fournisseurs, tâches, agent, skills), `src/` (interface React 19 + @xyflow/react), `src/shared/` (code commun serveur / navigateur), `tests/` (tests `node:test`, fournisseurs simulés), `public/vendor/pdfjs` (Mozilla PDF.js pour les PDF joints).

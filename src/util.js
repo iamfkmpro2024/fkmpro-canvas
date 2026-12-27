@@ -91,6 +91,22 @@ export function estimate(model, params = {}) {
   a = Math.round(a * 1000) / 1000;
   return { amount: a, unit: p.unit || 'cr', label: fmtMoney(a, p.unit) };
 }
+// Convertit un coût fournisseur natif en crédits SaaS (affichage ; le serveur reste l'autorité).
+export function saasPrice(model, cost, settings) {
+  const saas = settings?.saas;
+  if (!saas) return null;
+  if (model?.provider === 'demo') return { amount: 0, unit: 'cr', label: 'gratuit', saas: true };
+  const raw = String(cost?.unit || model?.price?.unit || 'cr').trim().toLowerCase();
+  const unit = !raw || raw === 'cr' || raw.includes('credit') ? 'cr' : (raw === '$' || raw.includes('usd')) ? '$' : (raw === '€' || raw.includes('eur')) ? '€' : (raw === 'pts' || raw.includes('point')) ? 'pts' : raw;
+  const rate = Number(saas.creditsPerUnit?.[unit] ?? 1);
+  let credits;
+  if (cost?.amount !== null && cost?.amount !== undefined && Number.isFinite(Number(cost.amount))) credits = Math.ceil(Number(cost.amount) * rate * 1e6) / 1e6;
+  else if (model?.kind === 'text' || /token/i.test(String(cost?.label || ''))) credits = Number(saas.textRequestCredits) || 0;
+  else credits = Number(saas.unknownPriceCredits) || 0;
+  credits = Math.round(credits * 10000) / 10000;
+  return { amount: credits, unit: 'cr', label: `${fmtNum(credits)} crédit${credits > 1 ? 's' : ''} SaaS`, saas: true };
+}
+
 export function priceLabel(m) {
   if (!m?.price) return '';
   if (m.provider === 'demo') return 'gratuit';

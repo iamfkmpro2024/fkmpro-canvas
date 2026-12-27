@@ -14,9 +14,9 @@ RUN apt-get update \
 WORKDIR /app
 ENV NODE_ENV=production \
     PORT=47700 \
-    FKM_HOST=0.0.0.0 \
-    FKM_NO_OPEN=1 \
-    FKM_DATA=/data
+    VIDEOWISE_HOST=0.0.0.0 \
+    VIDEOWISE_NO_OPEN=1 \
+    VIDEOWISE_DATA=/data
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY server.mjs ./

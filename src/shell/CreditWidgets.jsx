@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { RefreshCw, Wallet } from 'lucide-react';
 import { API } from '../api.js';
+import { useApp, loadWallet } from '../store.js';
 import { Popover } from '../ui.jsx';
 import { cx, fmtNum, fmtMoney, fmtTime } from '../util.js';
 
@@ -38,6 +39,9 @@ const dotStyle = (id, type) => {
 };
 
 export default function CreditWidgets() {
+  const auth = useApp('auth');
+  const wallet = useApp('wallet');
+  const saas = !!auth?.enabled;
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
@@ -68,6 +72,24 @@ export default function CreditWidgets() {
 
   useEffect(() => {
     alive.current = true;
+    if (saas) {
+      const tick = () => { if (document.visibilityState !== 'hidden') loadWallet(); };
+      loadWallet();
+      const timer = setInterval(tick, 60000);
+      const onFocus = () => loadWallet();
+      const onVisible = () => { if (document.visibilityState === 'visible') loadWallet(); };
+      const onJobsFinished = () => loadWallet();
+      window.addEventListener('focus', onFocus);
+      window.addEventListener('videowise:jobs-finished', onJobsFinished);
+      document.addEventListener('visibilitychange', onVisible);
+      return () => {
+        alive.current = false;
+        clearInterval(timer);
+        window.removeEventListener('focus', onFocus);
+        window.removeEventListener('videowise:jobs-finished', onJobsFinished);
+        document.removeEventListener('visibilitychange', onVisible);
+      };
+    }
     load();
     const tick = () => { if (document.visibilityState !== 'hidden') load(); };
     const timer = setInterval(tick, 60000);
@@ -84,7 +106,7 @@ export default function CreditWidgets() {
       window.removeEventListener('videowise:jobs-finished', onJobsFinished);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [load]);
+  }, [load, saas]);
 
   const items = widgetItems(data || {});
   const sig = `${items.length}|${items.map((p) => `${p.id}:${p.label}:${p.amount}:${p.frozen}:${p.unit}`).join('~')}`;
@@ -130,6 +152,21 @@ export default function CreditWidgets() {
   const openList = () => { cancelClose(); setOpen(true); };
   const scheduleClose = () => { cancelClose(); closeTimer.current = setTimeout(() => setOpen(false), 180); };
 
+  if (saas) {
+    const w = wallet?.enabled ? wallet : null;
+    const tip = w ? `Crédits SaaS disponibles : ${fmtNum(w.availableCredits)} crédits (allocation mensuelle ${fmtNum(w.monthlyAllowanceCredits)}, réservé ${fmtNum(w.reservedCredits)}) — ${w.usage?.dailyJobs ?? 0}/${w.limits?.dailyJobs || '∞'} générations aujourd’hui` : 'Crédits SaaS — clique pour actualiser';
+    return (
+      <div className="credit-widgets" role="group" aria-label="Crédits SaaS">
+        <div className="credit-inline">
+          <button type="button" className="credit-widget saas" title={tip} aria-label={tip} onClick={() => loadWallet()}>
+            <span className="cw-dot" aria-hidden="true" />
+            <span className="cw-name">Crédits SaaS</span>
+            <b>{w ? fmtNum(w.availableCredits) : '—'}</b>
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (!data || !items.length) return null;
   const shown = items.slice(0, inline);
   const pill = (p, measure = false) => {

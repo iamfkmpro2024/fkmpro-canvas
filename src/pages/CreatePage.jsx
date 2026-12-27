@@ -5,7 +5,7 @@ import { API } from '../api.js';
 import { go } from '../router.js';
 import { ModelPicker, SpecPicker } from '../pickers.jsx';
 import { Spinner, useFilePicker } from '../ui.jsx';
-import { cx, pickModel, defaultParams, estimate, collectInputs, assemblePrompt, fileKind } from '../util.js';
+import { cx, pickModel, defaultParams, estimate, collectInputs, assemblePrompt, fileKind, saasPrice } from '../util.js';
 import { makeNode, nodeFromAsset, buildTextPrompt } from '../canvas/factory.js';
 import { launchJob, needsConfirm } from '../launch.js';
 import { refItemsFor, videoPromptOf, requestRefs } from '../canvas/refs.js';
@@ -52,6 +52,7 @@ export default function CreatePage() {
   const model = pickModel(catalog, kind, modelIds[kind], settings?.defaults);
   const params = useMemo(() => defaultParams(kind, model, paramsBy[kind]), [kind, model, paramsBy]);
   const cost = estimate(model, params);
+  const displayCost = cost ? (saasPrice(model, cost, settings) || cost) : cost;
 
   const setKindP = (k) => { setKind(k); prefs.set('create.kind', k); };
   const setModel = (id) => { const next = { ...modelIds, [kind]: id }; setModelIds(next); prefs.set('create.models', next); };
@@ -106,8 +107,8 @@ export default function CreatePage() {
   async function startNow() {
     // Asked here, before creating the canvas; the server would refuse an unconfirmed paid job anyway.
     let confirmed = false;
-    if (model?.providerType !== 'wivy' && needsConfirm(model, kind, cost)) {
-      const price = cost?.amount == null ? (kind === 'text' ? 'facturé au token' : `prix inconnu (${kind === 'video' ? 'une vidéo coûte souvent plusieurs crédits' : 'image facturée'})`) : `coût estimé ${cost.label}`;
+    if (model?.providerType !== 'wivy' && needsConfirm(model, kind, cost, settings)) {
+      const price = cost?.amount == null ? (kind === 'text' ? 'facturé au token' : `prix inconnu (${kind === 'video' ? 'une vidéo coûte souvent plusieurs crédits' : 'image facturée'})`) : `coût estimé ${displayCost.label}${displayCost !== cost ? ` (fournisseur : ${cost.label})` : ''}`;
       if (!(await confirmDialog({ title: 'Confirmer la génération', message: `${model.label} (${model.providerLabel}) · ${price}. Lancer ?`, confirmLabel: 'Lancer' }))) return;
       confirmed = true;
     }
@@ -235,7 +236,7 @@ export default function CreatePage() {
           <SpecPicker kind={kind} model={model} params={params} onChange={setParams} placement="bottom" />
           {kind !== 'text' && kind !== 'audio' && <button type="button" className="chip-btn" onClick={enhance} disabled={enhancing} data-tip="Réécrit ton idée en prompt détaillé (modèle texte)" data-tip-pos="bottom">{enhancing ? <Spinner size={14} /> : <Wand2 size={14} />}Améliorer</button>}
           <div className="grow" />
-          {cost && <span className="cost"><Zap size={13} />{cost.label}</span>}
+          {cost && <span className="cost"><Zap size={13} />{displayCost.label}</span>}
           <button type="button" className="btn primary" onClick={start} disabled={busy}>{busy ? <Spinner size={16} /> : null}Commencer <ArrowRight size={16} /></button>
         </div>
       </div>

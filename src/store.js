@@ -6,6 +6,9 @@ const listeners = new Set();
 const state = {
   catalog: null, catalogError: null, catalogLoading: false,
   settings: null, balance: null, session: null,
+  auth: { loading: true, enabled: false, user: null, session: null },
+  workspace: { active: null, workspaces: [] },
+  wallet: null,
   theme: localStorage.getItem('fkm.theme') || 'dark',
   toasts: [], dialogs: [],
   agentOpen: false, // in-app agent chat panel
@@ -23,6 +26,8 @@ export async function loadCatalog(refresh = false) {
   finally { setState({ catalogLoading: false }); }
 }
 export async function loadSettings() { try { setState({ settings: await API.settings() }); } catch { /* shown elsewhere */ } }
+export async function loadWorkspace() { try { const w = await API.workspace(); setState({ workspace: w }); return w; } catch { return null; } }
+export async function loadWallet() { try { const w = await API.wallet(); setState({ wallet: w }); return w; } catch { return null; } }
 export function setTheme(t) { localStorage.setItem('fkm.theme', t); setState({ theme: t }); }
 
 let toastId = 0;

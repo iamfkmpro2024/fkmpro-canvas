@@ -1,7 +1,7 @@
 // Generation jobs: validation, cost estimate, queue with per-kind concurrency, persistence and resume.
 import { getSettings } from './settings.mjs';
 import { PROVIDERS, findModel, getCatalog } from './catalog.mjs';
-import { allJobs, getJob, putJob, addAsset, getAsset, assetUrl, flushAssets } from './store.mjs';
+import { allJobs, getJob, putJob, addAsset, getAsset, assetUrl, thumbUrl as storeThumbUrl, flushAssets } from './store.mjs';
 import { HttpError, newId, uuid, isSafeId, scrub, slug } from './util.mjs';
 import { goodapiImageCaps, goodapiVideoCaps } from './models.mjs';
 import { needsThumb, ensureThumb, referenceBytes } from './media.mjs';
@@ -9,6 +9,8 @@ import { assetPath } from './store.mjs';
 import { storageConfig } from './settings.mjs';
 import { REF_ROLES, TAG_RE, aliasProblem, checkRefs, compilePrompt, citationFormat, orderItems, videoCost } from '../src/shared/multimodal.js';
 import { ensureDuration, toGuaguAssets, toSignedUrls, cleanupJob } from './transport.mjs';
+import { currentWorkspace, isSaasMode, listWorkspaceKeys, runWithWorkspaceKey } from './workspace.mjs';
+import { priceModelJob, reserveJob, settleHold, releaseHold, markHoldReview, getHold, reopenHold, chargeTextCall, refundTextCall } from './credits.mjs';
 
 
 const queue = [];
@@ -17,11 +19,11 @@ const controllers = new Map();
 let shuttingDown = false;
 
 export function publicAsset(a) {
-  return { id: a.id, kind: a.kind, mime: a.mime, name: a.name, url: assetUrl(a), thumbUrl: needsThumb(a) ? `/thumbs/${a.id}.jpg` : assetUrl(a), width: a.width, height: a.height, duration: a.duration, bytes: a.bytes, origin: a.origin, category: a.category, folderId: a.folderId, library: !!a.library, canvasId: a.canvasId, jobId: a.jobId, createdAt: a.createdAt, prompt: a.prompt, model: a.model };
+  return { id: a.id, kind: a.kind, mime: a.mime, name: a.name, url: assetUrl(a), thumbUrl: needsThumb(a) ? storeThumbUrl(a) : assetUrl(a), width: a.width, height: a.height, duration: a.duration, bytes: a.bytes, origin: a.origin, category: a.category, folderId: a.folderId, library: !!a.library, canvasId: a.canvasId, jobId: a.jobId, createdAt: a.createdAt, prompt: a.prompt, model: a.model };
 }
 export function publicJob(j) {
   const outputs = (j.outputs || []).map((id) => { try { return publicAsset(getAsset(id)); } catch { return { id, missing: true }; } });
-  const { idem, system, quote, ...rest } = j;
+  const { idem, system, quote, holdId, ...rest } = j;
   const q = quote ? { id: quote.id, maximum: quote.maximum, currency: quote.currency, expiresAt: quote.expiresAt, mode: quote.mode } : undefined;
   return { ...rest, ...(q ? { quote: q } : {}), outputs, providerType: PROVIDERS[j.provider]?.type || '' };
 }
@@ -123,16 +125,18 @@ function sanitizeParams(kind, caps, p = {}) {
 }
 
 // The same click must never create two jobs, even when its two requests arrive at the same time.
-const inflightRequests = new Map(); // clientRequestId -> pending creation
+const inflightRequests = new Map(); // workspace:clientRequestId -> pending creation
 export function createJob(input) {
   const crid = typeof input?.clientRequestId === 'string' ? input.clientRequestId.slice(0, 80) : null;
   if (!crid) return createJobOnce(input);
-  if (inflightRequests.has(crid)) return inflightRequests.get(crid);
-  const p = createJobOnce(input).finally(() => inflightRequests.delete(crid));
-  inflightRequests.set(crid, p);
+  const key = `${currentWorkspace().key}:${crid}`;
+  if (inflightRequests.has(key)) return inflightRequests.get(key);
+  const p = createJobOnce(input).finally(() => inflightRequests.delete(key));
+  inflightRequests.set(key, p);
   return p;
 }
 async function createJobOnce(input) {
+  const wsKey = currentWorkspace().key;
   const kind = input?.kind;
   if (!['image', 'video', 'text', 'audio'].includes(kind)) throw new HttpError(400, 'Type de génération inconnu');
   const model = await findModel(String(input.modelId || ''));
@@ -206,17 +210,31 @@ async function createJobOnce(input) {
       throw new HttpError(409, `${model.label} — le coût réel est ${estimate.amount} cr${estimate.note ? ` (${estimate.note})` : ''}, plus que les ${seen} cr affichés. Lancer quand même ?`);
     }
   }
+  const jobId = newId('job');
+  const saasPrice = isSaasMode() ? priceModelJob(model, estimate, kind) : null;
   const job = {
-    id: newId('job'), kind, provider: model.provider, model: model.model, modelId: model.id, modelLabel: model.label,
+    id: jobId, workspaceId: wsKey, userId: currentWorkspace().userId || null, ...(saasPrice ? { saas: saasPrice, holdId: null } : {}), kind, provider: model.provider, model: model.model, modelId: model.id, modelLabel: model.label,
     prompt, system: typeof input.system === 'string' && input.system.trim() ? input.system.slice(0, 8000) : kind === 'text' ? SYS.text : undefined, mode: input.mode || undefined,
     params, refs, ...(plan ? { items: plan.items, finalPrompt: plan.finalPrompt, warnings: plan.warnings.length ? plan.warnings : undefined } : {}), clientRequestId: clientRequestId || undefined, canvasId: isSafeId(input.canvasId) ? input.canvasId : null, nodeId: typeof input.nodeId === 'string' ? input.nodeId.slice(0, 80) : null,
     ...(wivyTicket ? { quote: { id: wivyTicket.quoteId, maximum: wivyTicket.maximum, estimate: wivyTicket.estimate, currency: wivyTicket.currency, expiresAt: wivyTicket.expiresAt, mode: wivyTicket.mode, input: wivyTicket.input } } : {}),
     status: 'queued', progress: 0, statusText: 'En file d’attente', error: null, outputs: [], text: null,
     estimate, remoteId: null, idem: uuid(), createdAt: Date.now(),
   };
-  if (wivyTicket && !provider.claimQuote(wivyTicket.token)) throw new HttpError(409, 'Ce devis Wivy a déjà été utilisé — relance la génération pour obtenir un nouveau devis.');
-  try { putJob(job, { now: true }); } catch (e) { throw new HttpError(500, `Enregistrement impossible (${scrub(e.message)}) : rien n’a été lancé.`); }
-  queue.push(job.id);
+  let hold = null;
+  if (saasPrice) {
+    hold = await reserveJob({ workspaceKey: wsKey, userId: currentWorkspace().userId || null, jobId: job.id, amountMicro: saasPrice.micro, priceSnapshot: { ...saasPrice, modelId: model.id, model: model.model, provider: model.provider, kind }, idempotencyKey: clientRequestId || null, modelId: model.id, provider: model.provider });
+    job.holdId = hold.id;
+    job.saas = { ...saasPrice, holdId: hold.id };
+  }
+  if (wivyTicket && !provider.claimQuote(wivyTicket.token)) {
+    if (hold) await releaseHold(hold.id, 'wivy_quote_claim_failed').catch(() => {});
+    throw new HttpError(409, 'Ce devis Wivy a déjà été utilisé — relance la génération pour obtenir un nouveau devis.');
+  }
+  try { putJob(job, { now: true }); } catch (e) {
+    if (hold) await releaseHold(hold.id, 'job_write_failed').catch(() => {});
+    throw new HttpError(500, `Enregistrement impossible (${scrub(e.message)}) : rien n’a été lancé.`);
+  }
+  queue.push({ key: wsKey, id: job.id });
   pump();
   return publicJob(job);
 }
@@ -237,15 +255,28 @@ export async function quoteJob(providerName, input = {}) {
   const params = sanitizeParams(model.kind, model.caps || {}, input.params);
   const plan = model.kind === 'audio' ? await planAudio(model, input, params, prompt) : await planVideo(model, input, params, prompt);
   if (plan.errors.length) throw blocked(plan.errors);
-  return prov.quotePlan({ model, prompt, params, items: plan.items, finalPrompt: plan.finalPrompt });
+  const q = await prov.quotePlan({ model, prompt, params, items: plan.items, finalPrompt: plan.finalPrompt });
+  if (isSaasMode() && q && q.maximum !== undefined) {
+    const amount = Number(q.maximum);
+    const saas = priceModelJob(model, { amount: Number.isFinite(amount) ? amount : null, unit: q.currency || '$' }, model.kind);
+    return { ...q, saas };
+  }
+  return q;
 }
 
+function queueId(entry) { return typeof entry === 'string' ? entry : entry.id; }
+function queueKey(entry) { return typeof entry === 'string' ? currentWorkspace().key : entry.key; }
 function pump() {
   const conc = getSettings().concurrency;
   for (let i = 0; i < queue.length;) {
-    const job = getJob(queue[i]);
+    const entry = queue[i];
+    const key = queueKey(entry); const id = queueId(entry);
+    const job = runWithWorkspaceKey(key, () => getJob(id));
     if (!job || job.status !== 'queued') { queue.splice(i, 1); continue; }
-    if (running[job.kind] < (conc[job.kind] || 2)) { queue.splice(i, 1); run(job); } else i++;
+    if (running[job.kind] < (conc[job.kind] || 2)) {
+      queue.splice(i, 1);
+      runWithWorkspaceKey(key, () => { const fresh = getJob(id); if (fresh && fresh.status === 'queued') run(fresh); });
+    } else i++;
   }
 }
 
@@ -298,6 +329,7 @@ async function run(job) {
   } catch (e) {
     if (shuttingDown && ctrl.signal.aborted) { interrupted = true; return; }
     job.status = 'error'; job.statusText = ''; job.error = scrub(e?.message || String(e)).slice(0, 600);
+    job.ambiguous = !!(e?.ambiguous || job.remoteId || job.keepRefs);
   } finally {
     controllers.delete(job.id);
     running[job.kind]--;
@@ -306,6 +338,15 @@ async function run(job) {
       if (job.kind === 'video' && !job.keepRefs && !mayRun) cleanupJob(job.id).catch(() => {}); // temporary signed copies are deleted (kept until expiry if a task may exist)
       job.finishedAt = Date.now();
       try { putJob(job, { now: true }); } catch (e) { console.error('[jobs] état final non écrit :', scrub(e.message)); }
+      if (job.holdId && isSaasMode()) {
+        try {
+          if (job.status === 'done') await settleHold(job.holdId, null, { modelId: job.modelId, provider: job.provider, kind: job.kind });
+          else if (job.status === 'error') {
+            if (job.ambiguous) await markHoldReview(job.holdId);
+            else await releaseHold(job.holdId, 'job_error');
+          }
+        } catch (e) { console.error('[credits] règlement du job impossible :', scrub(e?.message || e)); }
+      }
       pump();
     }
   }
@@ -320,7 +361,7 @@ export async function previewJob(input) {
   const prompt = String(input.prompt || '').trim();
   const params = sanitizeParams('video', model.caps || {}, input.params);
   const plan = await planVideo(model, input, params, prompt);
-  const out = { ok: !plan.errors.length, model: { id: model.id, label: model.label, provider: model.provider }, params, ...plan };
+  const out = { ok: !plan.errors.length, model: { id: model.id, label: model.label, provider: model.provider }, params, ...plan, ...(isSaasMode() ? { saas: priceModelJob(model, plan.estimate, 'video') } : {}) };
   const prov = PROVIDERS[model.provider];
   if (input.deep && out.ok && prov?.precheck && plan.items.length) {
     const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(new Error('délai dépassé')), 180000);
@@ -342,31 +383,49 @@ export function listJobs({ ids, canvasId, kind, status, limit = 300 } = {}) {
   return list.slice().sort((a, b) => b.createdAt - a.createdAt).slice(0, limit).map(publicJob);
 }
 
-export function retryCheck(id) { // re-follow a video whose tracking stopped (task still alive at the provider)
+export async function retryCheck(id) { // re-follow a video whose tracking stopped (task still alive at the provider)
   const job = getJob(id);
   if (!job) throw new HttpError(404, 'Génération introuvable');
   // A provider task id to follow, or a Guagu order (idempotent key: the same order is found or recreated once).
   const prov = PROVIDERS[job.provider];
   if (job.status !== 'error' || !(job.remoteId || (['guagu', 'zhiying', 'upup'].includes(prov?.type) && job.idem))) throw new HttpError(400, 'Rien à reprendre pour cette génération.');
-  job.status = 'queued'; job.error = null; job.statusText = 'Reprise du suivi…'; job.resumed = true;
-  putJob(job, { now: true }); queue.push(job.id); pump();
+  if (isSaasMode()) {
+    let hold = job.holdId ? await getHold(job.holdId) : null;
+    if (!hold || ['released', 'settled'].includes(hold.status)) {
+      const prev = job.saas || priceModelJob({ provider: job.provider, id: job.modelId, kind: job.kind }, job.estimate, job.kind);
+      hold = await reserveJob({ workspaceKey: currentWorkspace().key, userId: currentWorkspace().userId || null, jobId: job.id, amountMicro: prev.micro || 0, priceSnapshot: { ...prev, modelId: job.modelId, provider: job.provider, kind: job.kind }, modelId: job.modelId, provider: job.provider });
+    } else if (hold.status === 'review') await reopenHold(job.holdId);
+    job.holdId = hold.id; job.saas = { ...(job.saas || {}), holdId: hold.id };
+  }
+  job.status = 'queued'; job.error = null; job.ambiguous = false; job.statusText = 'Reprise du suivi…'; job.resumed = true;
+  putJob(job, { now: true }); queue.push({ key: currentWorkspace().key, id: job.id }); pump();
   return publicJob(job);
 }
 
 // Called once at start: resume what a previous run left unfinished.
 export function resumeJobs() {
+  const wsKey = currentWorkspace().key;
   for (const job of allJobs()) {
-    if (job.status === 'queued') { queue.push(job.id); continue; }
+    const entry = { key: wsKey, id: job.id };
+    if (job.status === 'queued') { queue.push(entry); continue; }
     if (job.status !== 'running') continue;
-    if (job.kind === 'video' && job.remoteId) { job.status = 'queued'; queue.push(job.id); continue; }
+    if (job.kind === 'video' && job.remoteId) { job.status = 'queued'; queue.push(entry); continue; }
     const pt = PROVIDERS[job.provider]?.type || (job.provider === 'demo' ? 'demo' : '');
-    if (job.remoteId) { job.status = 'queued'; queue.push(job.id); continue; }
-    if (pt === 'guagu' || pt === 'demo' || pt === 'zhiying' || pt === 'upup') { job.status = 'queued'; job.progress = 0; job.resumed = true; queue.push(job.id); continue; } // idempotent provider keys: same key = same order/task
+    if (job.remoteId) { job.status = 'queued'; queue.push(entry); continue; }
+    if (pt === 'guagu' || pt === 'demo' || pt === 'zhiying' || pt === 'upup') { job.status = 'queued'; job.progress = 0; job.resumed = true; queue.push(entry); continue; } // idempotent provider keys: same key = same order/task
     job.status = 'error'; job.finishedAt = Date.now();
     job.error = `Interrompu : l’application a été fermée pendant la génération. ${job.modelLabel || job.provider} a peut-être déjà facturé ce résultat : vérifie ton historique d’utilisation avant de relancer.`;
+    job.ambiguous = true;
     putJob(job);
+    if (job.holdId) markHoldReview(job.holdId).catch(() => {});
   }
   setTimeout(pump, 1500);
+}
+export function resumeAllWorkspaces() {
+  if (!isSaasMode()) { resumeJobs(); return; }
+  for (const key of listWorkspaceKeys()) {
+    try { runWithWorkspaceKey(key, () => resumeJobs()); } catch (e) { console.error('[jobs] reprise du workspace', key, scrub(e.message)); }
+  }
 }
 export function shutdownJobs() { shuttingDown = true; for (const c of controllers.values()) c.abort(new Error('arrêt')); }
 
@@ -394,10 +453,15 @@ export async function assist({ mode, text, kind = 'image', shots = 3, modelId, r
   const n = Math.max(2, Math.min(12, Number(shots) || 3));
   const job = { id: newId('job'), kind: 'text', model: model.model, prompt, mode, shots: n, system: mode === 'storyboard' ? SYS.storyboard(n) : mode === 'enhance' ? SYS.enhance(kind) : SYS.text, maxTokens: mode === 'storyboard' ? 6000 : 3000, params: {} };
   const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(new Error('délai dépassé (3 min)')), 180000);
+  let textCharge = null;
   try {
     const refBufs = [];
     for (const id of (refs || []).filter(isSafeId).slice(0, 4)) { const a = getAsset(id); if (a.kind === 'image') refBufs.push({ id, kind: a.kind, ...(await referenceBytes(a, assetPath(a), ctrl.signal)) }); }
+    if (isSaasMode() && model.provider !== 'demo') {
+      textCharge = await chargeTextCall({ workspaceKey: currentWorkspace().key, userId: currentWorkspace().userId || null, reason: 'assist', modelId: model.id });
+    }
     const out = await PROVIDERS[model.provider].text(job, { signal: ctrl.signal, refs: refBufs, model, update() {} });
+    textCharge = null;
     if (mode !== 'storyboard') return { text: out.trim().replace(/^```\w*\n?|```$/g, '').trim(), model: model.label };
     const m = out.match(/\{[\s\S]*\}/);
     let parsed = null; try { parsed = JSON.parse(m ? m[0] : out); } catch { /* below */ }
@@ -405,6 +469,7 @@ export async function assist({ mode, text, kind = 'image', shots = 3, modelId, r
     if (!list?.length) throw new HttpError(502, 'Le modèle n’a pas renvoyé de storyboard lisible — réessaie.');
     return { shots: list.slice(0, n).map((x, i) => ({ title: String(x.title || `Plan ${i + 1}`).slice(0, 80), prompt: String(x.prompt || '').slice(0, 4000) })), model: model.label };
   } catch (e) {
+    if (textCharge?.micro) await refundTextCall({ workspaceKey: currentWorkspace().key, userId: currentWorkspace().userId || null, reason: 'assist_failed', amountMicro: textCharge.micro }).catch(() => {});
     if (e instanceof HttpError) throw e;
     throw new HttpError(502, scrub(e.message || String(e)));
   } finally { clearTimeout(timer); }

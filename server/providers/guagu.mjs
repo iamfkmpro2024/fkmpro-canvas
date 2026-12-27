@@ -6,13 +6,14 @@
 // whose creation got no answer is looked up by its Idempotency-Key (?request_id=) and, if absent, re-sent with
 // the SAME key (same order, paid once); changed parameters need a NEW key; ids are kept as strings.
 import { getSettings, resolveKey } from '../settings.mjs';
+import { envNames } from '../env.mjs';
 import { ProviderError, scrub, sleep, downloadResult, isPublicHttpsUrl, toDataUrl, sniff } from '../util.mjs';
 import { sizeFor, classicSize, videoSize } from '../models.mjs';
 import { guaguTierCaps } from '../refcaps.mjs';
 import { forgetGuaguAssets } from '../transport.mjs';
 
 // One Guagu Studio instance = one API entry (built-in Guagu, or a user-added Guagu-compatible API).
-export function createGuaguProvider(getConf, { name = 'guagu', label = 'Guagu', type = 'guagu', env = 'FKM_GUAGU_KEY', defaultBase = 'https://chen.guagu.cc' } = {}) {
+export function createGuaguProvider(getConf, { name = 'guagu', label = 'Guagu', type = 'guagu', env = envNames('GUAGU_KEY'), defaultBase = 'https://chen.guagu.cc' } = {}) {
 const conf = () => getConf() || {};
 const root = () => String(conf().baseUrl || defaultBase).replace(/\/+$/, '');
 const NATIVE = '/openapi/v1';
@@ -382,6 +383,6 @@ const api = { name, label, type, catalog, image, video, test, balance, precheck,
 return api;
 }
 
-const builtin = createGuaguProvider(() => getSettings().providers.guagu, { name: 'guagu', label: 'Guagu', type: 'guagu', env: 'FKM_GUAGU_KEY', defaultBase: 'https://chen.guagu.cc' });
+const builtin = createGuaguProvider(() => getSettings().providers.guagu, { name: 'guagu', label: 'Guagu', type: 'guagu', env: envNames('GUAGU_KEY'), defaultBase: 'https://chen.guagu.cc' });
 export const { catalog, image, video, test, balance, precheck, frGuagu, uploadReference, needsNative, nativeBody } = builtin;
 export default builtin;

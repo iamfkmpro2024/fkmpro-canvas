@@ -10,7 +10,7 @@ import { pipeline } from 'node:stream';
 import { APP_DIR, DATA_DIR, publicSettings, patchSettings } from './server/settings.mjs';
 import * as store from './server/store.mjs';
 import { getCatalog, invalidateCatalog, PROVIDERS, providerList } from './server/catalog.mjs';
-import { createJob, listJobs, resumeJobs, shutdownJobs, publicAsset, assist, retryCheck, estimateCost, previewJob, quoteJob } from './server/jobs.mjs';
+import { createJob, listJobs, resumeJobs, resumeAllWorkspaces, shutdownJobs, publicAsset, assist, retryCheck, estimateCost, previewJob, quoteJob } from './server/jobs.mjs';
 import { sweepTransport, testStorage, transportStats, ensureDuration } from './server/transport.mjs';
 import { deriveAsset } from './server/derive.mjs';
 import { previzStart, previzFrame, previzFinish, previzCancel } from './server/previz.mjs';
@@ -18,13 +18,19 @@ import * as agent from './server/agent.mjs';
 import * as skills from './server/skills.mjs';
 import { HttpError, MIME_BY_EXT, dirSizeAsync, scrub, isSafeId } from './server/util.mjs';
 import { hasFfmpeg, initFfmpeg, ensureThumb, needsThumb, deriveMedia, probeMedia } from './server/media.mjs';
+import { envValue } from './server/env.mjs';
+import { initAuth, authEnabled, authHandler, getAuthSession, closeAuth, workspaceContextForSession, listWorkspaceOptions, userCanAccessWorkspace } from './server/auth.mjs';
+import { runWithWorkspace, runWithWorkspaceKey, currentWorkspace, isSaasMode, listWorkspaceKeys, parseWorkspaceKey, rootForKey } from './server/workspace.mjs';
+import { migrateLegacyData, legacyMigrationPending } from './server/migration.mjs';
+import { initCredits, closeCredits, getWallet, priceModelJob, listReviewHolds, adminAdjustWallet, creditsStorage } from './server/credits.mjs';
+import { adminOverview, adminWorkspaces, adminAdjust, adminResolveHold } from './server/admin.mjs';
 
 const VERSION = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'package.json'), 'utf8')).version;
 const args = process.argv.slice(2);
 const argVal = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
-const BASE_PORT = Number(argVal('--port') || process.env.PORT || 47700);
-const LISTEN_HOST = String(process.env.FKM_HOST || '127.0.0.1').trim() || '127.0.0.1';
-const OPEN = !args.includes('--no-open') && process.env.FKM_NO_OPEN !== '1';
+const BASE_PORT = Number(argVal('--port') || envValue('PORT') || process.env.PORT || 47700);
+const LISTEN_HOST = String(envValue('HOST', '127.0.0.1')).trim() || '127.0.0.1';
+const OPEN = !args.includes('--no-open') && envValue('NO_OPEN') !== '1';
 const DIST = path.join(APP_DIR, 'dist');
 // A fresh session token on every start, never persisted to disk.
 const TOKEN = crypto.randomBytes(24).toString('hex');
@@ -47,12 +53,13 @@ async function readJsonBody(req, limit = 30 * 1024 * 1024) {
   try { return JSON.parse(buf.toString('utf8')); } catch { throw new HttpError(400, 'JSON invalide'); }
 }
 const stream = (res, file, opts) => pipeline(fs.createReadStream(file, opts), res, (e) => { if (e && e.code !== 'ERR_STREAM_PREMATURE_CLOSE') console.error('[fichier]', scrub(e.message)); });
-function serveFile(req, res, file, { immutable = false } = {}) {
+function serveFile(req, res, file, { immutable = false, privateCache = false } = {}) {
   let st; try { st = fs.statSync(file); } catch { return send(res, 404, 'Introuvable'); }
   if (!st.isFile()) return send(res, 404, 'Introuvable');
   const ext = path.extname(file).slice(1).toLowerCase();
   const type = MIME_BY_EXT[ext] || 'application/octet-stream';
-  const base = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache' };
+  const cacheControl = immutable ? (privateCache ? 'private, max-age=3600' : 'public, max-age=31536000, immutable') : 'no-cache';
+  const base = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': cacheControl };
   const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
   if (range && (range[1] || range[2])) {
     let start = range[1] ? Number(range[1]) : st.size - Number(range[2]);
@@ -67,22 +74,44 @@ function serveFile(req, res, file, { immutable = false } = {}) {
   if (req.method === 'HEAD') return res.end();
   stream(res, file);
 }
-// Public deployment: FKM_PUBLIC_URL/FKM_DEV_ORIGIN (comma-separated allowed) add their hosts + origins,
-// FKM_ALLOWED_HOSTS adds extra Host headers (www., proxy hostname…).
-const PUBLIC_ORIGINS = [process.env.FKM_DEV_ORIGIN, process.env.FKM_PUBLIC_URL]
+// Public deployment: VIDEOWISE_PUBLIC_URL / VIDEOWISE_DEV_ORIGIN (FKM_ legacy accepted; comma-separated)
+// add their hosts + origins; VIDEOWISE_ALLOWED_HOSTS adds extra Host headers (www., proxy hostname…).
+const PUBLIC_ORIGINS = [envValue('DEV_ORIGIN'), envValue('PUBLIC_URL')]
   .filter(Boolean).flatMap((v) => String(v).split(',')).map((v) => v.trim().replace(/\/+$/, '')).filter(Boolean);
 const EXTRA_HOSTS = (() => {
   const out = [];
   for (const o of PUBLIC_ORIGINS) { try { out.push(new URL(o).host.toLowerCase()); } catch { /* ignore */ } }
-  for (const h of String(process.env.FKM_ALLOWED_HOSTS || '').split(',')) { const v = h.trim().toLowerCase(); if (v) out.push(v); }
+  for (const h of String(envValue('ALLOWED_HOSTS', '')).split(',')) { const v = h.trim().toLowerCase(); if (v) out.push(v); }
   return out;
 })();
 const allowedHosts = () => new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, ...EXTRA_HOSTS]);
-const allowedOrigins = () => new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`, ...PUBLIC_ORIGINS]);
-// Optional HTTP Basic Auth gate for public deployments (FKM_BASIC_PASSWORD; user defaults to "videowise").
-const BASIC_USER = process.env.FKM_BASIC_USER || 'videowise';
+// Extra Host headers (www., proxy hostname…) are also accepted as browser origins with the public scheme.
+const EXTRA_ORIGINS = (() => {
+  const schemes = new Set();
+  for (const o of PUBLIC_ORIGINS) { try { schemes.add(new URL(o).protocol.replace(/:$/, '')); } catch { /* ignore */ } }
+  if (!schemes.size) schemes.add('http');
+  return EXTRA_HOSTS.flatMap((h) => [...schemes].map((sc) => `${sc}://${h}`));
+})();
+const allowedOrigins = () => new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`, ...PUBLIC_ORIGINS, ...EXTRA_ORIGINS]);
+// Better Auth : URL publique, origines autorisées et base PostgreSQL (DATABASE_URL / VIDEOWISE_DATABASE_URL).
+const AUTH_BASE_URL = PUBLIC_ORIGINS.find((o) => o.startsWith('https://')) || PUBLIC_ORIGINS[0] || `http://127.0.0.1:${BASE_PORT}`;
+const AUTH_DATABASE_URL = envValue('DATABASE_URL') || process.env.DATABASE_URL || '';
+const AUTH_ORIGINS = [...new Set([
+  ...PUBLIC_ORIGINS,
+  ...EXTRA_ORIGINS,
+  `http://127.0.0.1:${BASE_PORT}`, `http://localhost:${BASE_PORT}`,
+].filter(Boolean))];
+function authOriginAllowed(req) {
+  const origin = req.headers.origin;
+  let o = origin || '';
+  if (!o && req.headers.referer) { try { o = new URL(req.headers.referer).origin; } catch { /* ignore */ } }
+  if (!o) return true; // non-browser client; Better Auth still rejects cookie requests with no origin
+  return allowedOrigins().has(o);
+}
+// Optional HTTP Basic Auth gate for public deployments (VIDEOWISE_BASIC_PASSWORD; user defaults to "videowise").
+const BASIC_USER = envValue('BASIC_USER', 'videowise');
 const BASIC_HASH = (() => {
-  const pw = process.env.FKM_BASIC_PASSWORD;
+  const pw = envValue('BASIC_PASSWORD');
   return pw ? crypto.createHash('sha256').update(`${BASIC_USER}:${pw}`).digest() : null;
 })();
 function isAuthorized(req) {
@@ -100,13 +129,44 @@ const CSP = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' bl
 const routes = [];
 const route = (method, pattern, handler) => routes.push({ method, re: new RegExp(`^${pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)')}$`), handler });
 
-route('GET', '/api/session', () => ({ token: TOKEN, version: VERSION, dataDir: DATA_DIR, ffmpeg: hasFfmpeg(), app: 'videowise' }));
-route('GET', '/api/catalog', async ({ query }) => getCatalog({ refresh: query.get('refresh') === '1' }));
-route('GET', '/api/balance', async () => ({ guagu: PROVIDERS.guagu.balance ? await PROVIDERS.guagu.balance() : null }));
+route('GET', '/api/session', () => ({ token: TOKEN, version: VERSION, ...(authEnabled() ? {} : { dataDir: DATA_DIR }), ffmpeg: hasFfmpeg(), app: 'videowise' }));
+route('GET', '/api/admin/overview', async ({ req }) => { requireAdminIfSaas(req); return adminOverview(); });
+route('GET', '/api/admin/workspaces', async ({ req }) => { requireAdminIfSaas(req); return adminWorkspaces(); });
+route('PATCH', '/api/admin/workspaces/:key/credits', async ({ req, params, body }) => {
+  requireAdminIfSaas(req);
+  return adminAdjust({ workspaceKey: params.key, body: body || {}, adminUserId: req.ws?.userId || null });
+});
+route('GET', '/api/admin/holds', async ({ req, query }) => { requireAdminIfSaas(req); return { holds: await listReviewHolds(query.get('workspace') || null, 100) }; });
+route('POST', '/api/admin/holds/:id/resolve', async ({ req, params, body }) => {
+  requireAdminIfSaas(req);
+  return adminResolveHold({ holdId: params.id, action: body?.action, actualCredits: body?.actualCredits, adminUserId: req.ws?.userId || null });
+});
+route('GET', '/api/wallet', async () => {
+  if (!authEnabled()) return { enabled: false };
+  const wallet = await getWallet(currentWorkspace().key);
+  return { enabled: true, ...wallet };
+});
+route('GET', '/api/workspace', async ({ req }) => {
+  const ws = currentWorkspace();
+  const list = authEnabled() && req.auth ? await listWorkspaceOptions(req, req.auth) : [];
+  const active = { key: ws.key, type: ws.type, id: ws.orgId || null, role: ws.workspaceRole || 'owner', isAdmin: !!ws.isAdmin };
+  const name = (list.find((o) => o.key === ws.key) || {}).name || (ws.type === 'personal' ? 'Personnel' : 'Espace de travail');
+  return { active: { ...active, name }, workspaces: list.map((o) => ({ ...o, active: o.key === ws.key })) };
+});
+route('GET', '/api/catalog', async ({ query, req }) => {
+  const c = await getCatalog({ refresh: query.get('refresh') === '1' });
+  if (authEnabled() && !req?.ws?.isAdmin) {
+    const providers = Object.fromEntries(Object.entries(c.providers || {}).map(([k, v]) => [k, { ...v, balance: null }]));
+    return { ...c, providers };
+  }
+  return c;
+});
+route('GET', '/api/balance', async ({ req }) => { requireAdminIfSaas(req); return { guagu: PROVIDERS.guagu.balance ? await PROVIDERS.guagu.balance() : null }; });
 // Balances of every active API that exposes one (credit widgets + credit optimizer + settings cards).
 // Read server-side with the keys; the browser only gets the amounts.
 let balancesCache = null; // 15 s: the widgets may refresh often without calling the providers each time
-route('GET', '/api/balances', async ({ query }) => {
+route('GET', '/api/balances', async ({ query, req }) => {
+  requireAdminIfSaas(req);
   const force = query?.get?.('refresh') === '1';
   if (!force && balancesCache && Date.now() - balancesCache.at < 15000) return balancesCache.data;
   const list = providerList().filter((p) => p.enabled && p.hasBalance);
@@ -120,7 +180,7 @@ route('GET', '/api/balances', async ({ query }) => {
   balancesCache = { at: Date.now(), data };
   return data;
 });
-route('POST', '/api/storage/test', async () => testStorage());
+route('POST', '/api/storage/test', async ({ req }) => { requireAdminIfSaas(req); return testStorage(); });
 route('GET', '/api/transport', () => transportStats());
 route('GET', '/api/settings', () => publicSettings());
 route('PUT', '/api/settings', async ({ body }) => { const r = patchSettings(body); invalidateCatalog(); balancesCache = null; return r; });
@@ -129,7 +189,8 @@ route('POST', '/api/providers/:name/quote', async ({ params, body }) => {
   if (!isSafeId(params.name)) throw new HttpError(400, 'Fournisseur invalide');
   return quoteJob(params.name, body || {});
 });
-route('POST', '/api/providers/:name/test', async ({ params }) => {
+route('POST', '/api/providers/:name/test', async ({ params, req }) => {
+  requireAdminIfSaas(req);
   const p = PROVIDERS[params.name]; if (!p) throw new HttpError(404, 'Fournisseur inconnu');
   try { const r = await p.test(); invalidateCatalog(); return r; } catch (e) { return { ok: false, message: scrub(e.message) }; }
 });
@@ -161,6 +222,7 @@ route('POST', '/api/assets', async ({ req }) => {
   const a = store.addAsset(buf, { name, origin: 'upload', canvasId: String(req.headers['x-canvas-id'] || '') || null, library: req.headers['x-library'] === '1', category: String(req.headers['x-category'] || 'none') });
   ensureThumb(a, store.assetPath(a)).catch(() => {});
   if (a.kind !== 'image') { const info = await probeMedia(store.assetPath(a)).catch(() => null); store.audioOnlyFix(a.id, info); if (info?.duration) store.patchAsset(a.id, { duration: info.duration, ...(info.width && info.hasVideo ? { width: info.width, height: info.height } : {}) }); } // duration known from the start (reference limits)
+  store.flushAssets();
   return publicAsset(store.getAsset(a.id));
 });
 route('GET', '/api/assets/:id', ({ params }) => publicAsset(store.getAsset(params.id)));
@@ -197,7 +259,7 @@ route('GET', '/api/jobs', ({ query }) => listJobs({
 route('POST', '/api/jobs', async ({ body }) => createJob(body || {}));
 route('POST', '/api/jobs/preview', async ({ body }) => previewJob(body || {}));
 route('POST', '/api/jobs/:id/check', ({ params }) => retryCheck(params.id));
-route('POST', '/api/estimate', async ({ body }) => { const c = await getCatalog(); const m = [...c.image, ...c.video, ...c.text].find((x) => x.id === body?.modelId); return m ? estimateCost(m, body.params || {}) : null; });
+route('POST', '/api/estimate', async ({ body }) => { const c = await getCatalog(); const m = [...c.image, ...c.video, ...c.text, ...c.audio].find((x) => x.id === body?.modelId); if (!m) return null; const est = estimateCost(m, body.params || {}); return { ...est, ...(isSaasMode() ? { saas: priceModelJob(m, est, m.kind) } : {}) }; });
 route('POST', '/api/assist', async ({ body }) => assist(body || {}));
 
 // Continuity Lock sheets (characters, sets, light, palette, style, ambience).
@@ -233,14 +295,63 @@ route('POST', '/api/skills/import-zip', async ({ req }) => skills.importSkillsZi
 route('PATCH', '/api/skills/:slug', ({ params, body }) => skills.updateSkill(params.slug, body || {}));
 route('PUT', '/api/skills/:slug/canvases/:canvasId', ({ params, body }) => { if (!isSafeId(params.canvasId)) throw new HttpError(400, 'Canevas invalide'); return skills.linkSkill(params.slug, params.canvasId, body?.on !== false); });
 route('DELETE', '/api/skills/:slug', ({ params }) => { skills.deleteSkill(params.slug); return { ok: true }; });
-let sizeCache = { at: 0, v: null, p: null };
+const sizeCaches = new Map(); // workspace key -> { at, v, p }
 function storageSize() {
-  if (sizeCache.v && Date.now() - sizeCache.at < 60000) return sizeCache.v;
-  sizeCache.p ||= dirSizeAsync(DATA_DIR).then((v) => { sizeCache = { at: Date.now(), v, p: null }; return v; }, (e) => { sizeCache.p = null; throw e; });
-  return sizeCache.p;
+  const key = currentWorkspace().key;
+  const hit = sizeCaches.get(key);
+  if (hit?.v && Date.now() - hit.at < 60000) return Promise.resolve(hit.v);
+  if (hit?.p) return hit.p;
+  const entry = hit || { at: 0, v: null, p: null };
+  entry.p = dirSizeAsync(currentWorkspace().root).then((v) => { entry.at = Date.now(); entry.v = v; entry.p = null; sizeCaches.set(key, entry); return v; }, (e) => { entry.p = null; throw e; });
+  sizeCaches.set(key, entry);
+  return entry.p;
 }
 route('GET', '/api/stats', async () => ({ storage: await storageSize(), canvases: store.listCanvases().length, assets: store.listAssets().length }));
-route('POST', '/api/open-data-folder', () => { if (process.platform === 'win32') spawn('explorer.exe', [DATA_DIR], { detached: true, stdio: 'ignore' }).unref(); return { ok: true }; });
+route('POST', '/api/open-data-folder', ({ req }) => { if (authEnabled()) throw new HttpError(403, 'Indisponible en mode SaaS.'); if (process.platform === 'win32') spawn('explorer.exe', [DATA_DIR], { detached: true, stdio: 'ignore' }).unref(); return { ok: true }; });
+
+function requireAdminIfSaas(req) {
+  if (isSaasMode() && !req?.ws?.isAdmin) throw new HttpError(403, 'Réservé aux administrateurs de la plateforme.');
+}
+function findAssetWorkspace({ file, id }) {
+  for (const key of listWorkspaceKeys()) {
+    try {
+      const raw = fs.readFileSync(path.join(rootForKey(key), 'assets.json'), 'utf8');
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) continue;
+      const a = id ? list.find((x) => x.id === id) : list.find((x) => x.file === file);
+      if (a) return { key, asset: a };
+    } catch { /* workspace without assets */ }
+  }
+  return null;
+}
+async function serveInWorkspace(req, res, kind, name) {
+  if (kind === 'files') {
+    if (!/^as_[a-z0-9]+[\w.-]*$/i.test(name)) return send(res, 404, 'Introuvable');
+    return serveFile(req, res, path.join(store.filesDir(), name), { immutable: true, privateCache: authEnabled() });
+  }
+  const id = name.replace(/\.jpg$/i, '');
+  let a = null; try { a = store.getAsset(id); } catch { return send(res, 404, 'Introuvable'); }
+  const t = await ensureThumb(a, store.assetPath(a)).catch(() => null);
+  return serveFile(req, res, t || store.assetPath(a), { immutable: !!t || !needsThumb(a), privateCache: authEnabled() });
+}
+async function serveProtectedAsset(req, res, kind, p) {
+  if (!authEnabled()) return serveInWorkspace(req, res, kind, path.basename(p));
+  const sess = await getAuthSession(req);
+  if (!sess) return send(res, 401, 'Connexion requise');
+  const prefix = kind === 'files' ? '/files/' : '/thumbs/';
+  const segs = p.slice(prefix.length).split('/').filter(Boolean);
+  let wsKey = null; let name = '';
+  if (segs.length === 2 && /^(user_|org_)/.test(segs[0])) { wsKey = segs[0]; name = segs[1]; }
+  else if (segs.length === 1) { name = segs[0]; }
+  else return send(res, 404, 'Introuvable');
+  if (!wsKey) {
+    const found = findAssetWorkspace(kind === 'files' ? { file: name } : { id: name.replace(/\.jpg$/i, '') });
+    if (!found) return send(res, 404, 'Introuvable');
+    wsKey = found.key;
+  }
+  if (!(await userCanAccessWorkspace(req, sess, wsKey))) return send(res, 404, 'Introuvable');
+  return runWithWorkspaceKey(wsKey, {}, () => serveInWorkspace(req, res, kind, name));
+}
 
 // ------------------------------------------------------------------ server
 const server = http.createServer(async (req, res) => {
@@ -254,34 +365,41 @@ const server = http.createServer(async (req, res) => {
     if (!allowedHosts().has(String(req.headers.host || '').toLowerCase())) return send(res, 421, 'Hôte refusé');
     const url = new URL(req.url, `http://${req.headers.host}`);
     let p; try { p = decodeURIComponent(url.pathname); } catch { return send(res, 400, 'Adresse invalide'); }
+    if (p === '/api/auth/status') return send(res, 200, { enabled: authEnabled() });
+    if (authEnabled() && p.startsWith('/api/auth/')) {
+      if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS' && !authOriginAllowed(req)) return send(res, 403, { error: 'Origine refusée' });
+      return authHandler()(req, res);
+    }
     if (p.startsWith('/api/')) {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        const origin = req.headers.origin;
-        if ((origin && !allowedOrigins().has(origin)) || req.headers['x-fkm-token'] !== TOKEN) return send(res, 403, { error: 'Session expirée — recharge la page (F5).' });
-      }
-      for (const r of routes) {
-        if (r.method !== req.method) continue;
-        const m = r.re.exec(p);
-        if (!m) continue;
-        const ctype = String(req.headers['content-type'] || '');
-        const body = req.method !== 'GET' && !(r.method === 'POST' && p === '/api/assets') && ctype.includes('json') ? await readJsonBody(req) : undefined;
-        const out = await r.handler({ req, res, params: m.groups || {}, query: url.searchParams, body });
-        if (res.headersSent || res.writableEnded) return undefined; // streamed answer (agent)
-        return send(res, 200, out ?? null);
-      }
-      return send(res, 404, { error: 'Route inconnue' });
+      const authSess = authEnabled() ? await getAuthSession(req) : null;
+      if (authEnabled() && !authSess) return send(res, 401, { error: 'Connexion requise — connectez-vous pour continuer.' });
+      req.auth = authSess || null;
+      const wsCtx = authEnabled() ? await workspaceContextForSession(req, authSess) : currentWorkspace();
+      if (!wsCtx) return send(res, 401, { error: 'Connexion requise — connectez-vous pour continuer.' });
+      req.ws = wsCtx;
+      return await runWithWorkspace(wsCtx, async () => {
+        if (wsCtx.isAdmin && wsCtx.type === 'personal' && legacyMigrationPending()) {
+          try { migrateLegacyData(wsCtx.key, wsCtx.userId); } catch (e) { console.error('[migration] échec :', scrub(e?.message || e)); }
+        }
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          const origin = req.headers.origin;
+          if ((origin && !allowedOrigins().has(origin)) || req.headers['x-fkm-token'] !== TOKEN) return send(res, 403, { error: 'Session expirée — recharge la page (F5).' });
+        }
+        for (const r of routes) {
+          if (r.method !== req.method) continue;
+          const m = r.re.exec(p);
+          if (!m) continue;
+          const ctype = String(req.headers['content-type'] || '');
+          const body = req.method !== 'GET' && !(r.method === 'POST' && p === '/api/assets') && ctype.includes('json') ? await readJsonBody(req) : undefined;
+          const out = await r.handler({ req, res, params: m.groups || {}, query: url.searchParams, body });
+          if (res.headersSent || res.writableEnded) return undefined; // streamed answer (agent)
+          return send(res, 200, out ?? null);
+        }
+        return send(res, 404, { error: 'Route inconnue' });
+      });
     }
-    if (p.startsWith('/thumbs/')) { // light JPEG preview of a big image, created on first request
-      const id = path.basename(p).replace(/\.jpg$/i, '');
-      let a = null; try { a = store.getAsset(id); } catch { return send(res, 404, 'Introuvable'); }
-      const t = await ensureThumb(a, store.assetPath(a)).catch(() => null);
-      return serveFile(req, res, t || store.assetPath(a), { immutable: !!t || !needsThumb(a) }); // a failed thumbnail is retried next time
-    }
-    if (p.startsWith('/files/')) {
-      const name = path.basename(p);
-      if (!/^as_[a-z0-9]+[\w.-]*$/i.test(name)) return send(res, 404, 'Introuvable');
-      return serveFile(req, res, path.join(store.DIRS.files, name), { immutable: true });
-    }
+    if (p.startsWith('/thumbs/')) return await serveProtectedAsset(req, res, 'thumbs', p);
+    if (p.startsWith('/files/')) return await serveProtectedAsset(req, res, 'files', p);
     // static app
     const rel = p === '/' ? 'index.html' : p.replace(/^\/+/, '');
     const file = path.join(DIST, rel);
@@ -353,12 +471,19 @@ server.on('listening', () => {
   const url = `http://127.0.0.1:${PORT}`;
   writeLock();
   console.log(`\n  Videowise ${VERSION} — ${url}\n  Données : ${DATA_DIR}\n  (Ferme cette fenêtre pour arrêter l'application.)\n`);
-  resumeJobs();
-  setTimeout(() => sweepTransport({ activeJobIds: listJobs({ status: 'active' }).map((j) => j.id) }).catch(() => {}), 20000);
+  if (isSaasMode()) {
+    resumeAllWorkspaces();
+    for (const key of listWorkspaceKeys()) {
+      try { runWithWorkspaceKey(key, {}, () => setTimeout(() => sweepTransport({ activeJobIds: listJobs({ status: 'active' }).map((j) => j.id) }).catch(() => {}), 20000)); } catch { /* ignore */ }
+    }
+  } else {
+    resumeJobs();
+    setTimeout(() => sweepTransport({ activeJobIds: listJobs({ status: 'active' }).map((j) => j.id) }).catch(() => {}), 20000);
+  }
   getCatalog().then((c) => console.log(`  Modèles : ${c.image.length} image · ${c.video.length} vidéo · ${c.text.length} texte`)).catch(() => {});
   openBrowser(url);
 });
-function stop() { shutdownJobs(); try { store.flushAll(); } catch {} dropLock(); process.exit(0); }
+function stop() { shutdownJobs(); try { store.flushAll(); } catch {} dropLock(); closeCredits().catch(() => {}); closeAuth().catch(() => {}); process.exit(0); }
 process.on('SIGINT', stop); process.on('SIGTERM', stop); process.on('SIGHUP', stop); process.on('SIGBREAK', stop);
 process.on('exit', dropLock);
 process.on('unhandledRejection', (e) => console.error('[promesse]', scrub(e?.stack || e)));
@@ -367,5 +492,13 @@ process.on('uncaughtException', (e) => { console.error('[erreur inattendue]', sc
 
 await checkLock();
 await initFfmpeg(); // detected once here, never in the middle of a request
+try {
+  const a = await initAuth({ baseURL: AUTH_BASE_URL, trustedOrigins: AUTH_ORIGINS, databaseUrl: AUTH_DATABASE_URL });
+  await initCredits();
+  if (a.enabled) console.log(`  Auth : Better Auth (${a.storage})${a.requireEmailVerification ? ' — vérification e-mail requise' : ''}${a.resend ? ' — Resend configuré' : ''} — crédits ${creditsStorage()}`);
+} catch (e) {
+  console.error(`[auth] initialisation impossible : ${scrub(e?.message || e)}`);
+  process.exit(1);
+}
 PORT = BASE_PORT;
 server.listen(PORT, LISTEN_HOST);

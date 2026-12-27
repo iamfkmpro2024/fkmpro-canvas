@@ -5,7 +5,7 @@ export function parseHash(h = location.hash) {
   const parts = path.split('/').filter(Boolean);
   const query = Object.fromEntries(new URLSearchParams(qs || ''));
   if (parts[0] === 'canvas' && parts[1]) return { name: 'canvas', id: parts[1], query };
-  if (['canvases', 'history', 'library', 'settings', 'guide'].includes(parts[0])) return { name: parts[0], id: parts[1], query };
+  if (['canvases', 'history', 'library', 'settings', 'guide', 'admin', 'accept-invitation'].includes(parts[0])) return { name: parts[0], id: parts[1], query };
   return { name: 'create', query };
 }
 export function useRoute() {

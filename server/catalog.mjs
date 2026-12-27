@@ -26,7 +26,7 @@ function customProvider(id) {
     : c.type === 'zhiying'
       ? createZhiyingProvider(getConf, { name: id, label: c.label || 'Zhiying', type: 'zhiying', env: null })
       : c.type === 'wivy'
-        ? createWivyProvider(getConf, { name: id, label: c.label || 'Wivy', type: 'wivy', env: 'WIVY_API_KEY' })
+        ? createWivyProvider(getConf, { name: id, label: c.label || 'Wivy', type: 'wivy', env: ['VIDEOWISE_WIVY_API_KEY', 'WIVY_API_KEY'] })
         : c.type === 'upup'
           ? createUpupProvider(getConf, { name: id, label: c.label || 'UpUp', type: 'upup' })
           : createGoodapiProvider(getConf, { name: id, label: c.label || 'GoodAPI', type: 'goodapi', env: null });

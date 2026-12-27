@@ -5,7 +5,7 @@ import { useMemo, useRef, useState } from 'react';
 import { ArrowUp, Paperclip, Library, Maximize2, Minimize2, Wand2, Zap, X, Type, Video, Music, Boxes, Image as ImageIcon, Star, Sparkles, WandSparkles, BookmarkPlus, Users, Mic, Eye } from 'lucide-react';
 import { ModelPicker, SpecPicker } from '../pickers.jsx';
 import { Popover, Spinner } from '../ui.jsx';
-import { cx, pickModel, defaultParams, estimate, fmtMoney } from '../util.js';
+import { cx, pickModel, defaultParams, estimate, fmtMoney, saasPrice } from '../util.js';
 import { RefChips, CapsBar, MentionInput, MentionStrip, CastPicker } from './MultiRefs.jsx';
 import { roleLabel } from '../shared/multimodal.js';
 import { voiceAlias, fallbackModel } from './refs.js';
@@ -29,7 +29,8 @@ export default function Composer({ node, inputs, catalog, settings, actions, sto
   const audio = kind === 'audio';
   const model = pickModel(catalog, kind, d.modelId, settings?.defaults);
   const params = useMemo(() => defaultParams(kind, model, d.params), [kind, model, d.params]);
-  const cost = kind === 'text' ? null : video && analysis?.cost ? { amount: analysis.cost.amount, label: model?.provider === 'demo' ? 'gratuit' : fmtMoney(analysis.cost.amount, model?.price?.unit) } : estimate(model, params);
+  const cost = kind === 'text' ? null : video && analysis?.cost ? { amount: analysis.cost.amount, label: model?.provider === 'demo' ? 'gratuit' : fmtMoney(analysis.cost.amount, model?.price?.unit), unit: model?.price?.unit } : estimate(model, params);
+  const shownCost = cost ? (saasPrice(model, cost, settings) || cost) : null;
   const busy = d.status === 'queued' || d.status === 'running';
   const blocked = (video || audio) && analysis?.errors?.length > 0;
   const storageBlocked = video && analysis?.errors?.some((e) => e.includes('liens HTTPS'));
@@ -191,7 +192,7 @@ export default function Composer({ node, inputs, catalog, settings, actions, sto
           </>
         ) : null}
         <div className="grow" />
-        {cost && <span className="cost" data-tip={model?.price?.per === 'second' ? (model?.kind === 'audio' ? 'Tarif à la seconde (le devis Wivy fixe le maximum exact)' : 'Facturé à la seconde') : model?.price?.per === '1000chars' ? 'Tarif pour 1 000 caractères (le devis Wivy fixe le maximum exact)' : analysis?.cost?.refSec ? `Dont ${analysis.cost.refSec} s de vidéo de référence facturées` : 'Coût estimé (crédits du fournisseur)'} data-tip-pos="top"><Zap size={13} />{cost.label}</span>}
+        {cost && <span className="cost" data-tip={model?.price?.per === 'second' ? (model?.kind === 'audio' ? 'Tarif à la seconde (le devis Wivy fixe le maximum exact)' : 'Facturé à la seconde') : model?.price?.per === '1000chars' ? 'Tarif pour 1 000 caractères (le devis Wivy fixe le maximum exact)' : analysis?.cost?.refSec ? `Dont ${analysis.cost.refSec} s de vidéo de référence facturées` : shownCost?.saas ? `Coût estimé en crédits SaaS (fournisseur : ${cost.label})` : 'Coût estimé (crédits du fournisseur)'} data-tip-pos="top"><Zap size={13} />{shownCost.label}</span>}
         <button type="button" className="send-btn" onClick={actions.generate} disabled={busy || blocked} aria-label="Générer" data-tip={busy ? 'Génération en cours…' : blocked ? 'Génération bloquée : voir les points en rouge' : 'Générer (Ctrl+Entrée)'} data-tip-pos="top">{busy ? <Spinner size={16} /> : <ArrowUp size={18} />}</button>
       </div>
       {video && <CastPicker open={castOpen} onClose={() => setCastOpen(false)} anchor={castAnchor} sheets={sheets} value={d.cast || []} onChange={(ids) => actions.patch({ cast: ids }, true)} onManage={() => actions.openContinuity()} />}

@@ -3,10 +3,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { DATA_DIR } from './settings.mjs';
+import { currentWorkspace } from './workspace.mjs';
 
-export const THUMB_DIR = path.join(DATA_DIR, 'thumbs');
-export const REF_DIR = path.join(DATA_DIR, 'refcache');
+const thumbDir = () => path.join(currentWorkspace().root, 'thumbs');
+const refDir = () => path.join(currentWorkspace().root, 'refcache');
 export const THUMB_MAX = 1280; // long side of UI thumbnails (nodes, grids, covers)
 export const REF_MAX = 2048; // long side of reference images sent to the providers
 
@@ -49,15 +49,16 @@ const acquire = (priority) => new Promise((r) => { if (active < 2) { active++; r
 const release = () => { const next = waiting.shift(); if (next) next(); else active--; };
 const inflight = new Map();
 function once(key, fn, priority = false) {
-  if (inflight.has(key)) return inflight.get(key);
-  const p = (async () => { await acquire(priority); try { return await fn(); } finally { release(); inflight.delete(key); } })();
-  inflight.set(key, p);
+  const fullKey = `${currentWorkspace().key}:${key}`;
+  if (inflight.has(fullKey)) return inflight.get(fullKey);
+  const p = (async () => { await acquire(priority); try { return await fn(); } finally { release(); inflight.delete(fullKey); } })();
+  inflight.set(fullKey, p);
   return p;
 }
 const scaleFilter = (max) => `scale='min(${max},iw)':'min(${max},ih)':force_original_aspect_ratio=decrease`;
 
 export const needsThumb = (a) => a?.kind === 'image' && !/gif/.test(a.mime || '') && (!a.width || !a.height || a.width > THUMB_MAX || a.height > THUMB_MAX || a.bytes > 2.5e6);
-export const thumbFile = (id) => path.join(THUMB_DIR, `${id}.jpg`);
+export const thumbFile = (id) => path.join(thumbDir(), `${id}.jpg`);
 
 // Path of a JPEG thumbnail for this image asset, created on first use; null = use the original.
 export async function ensureThumb(asset, srcPath) {
@@ -67,7 +68,7 @@ export async function ensureThumb(asset, srcPath) {
   if (!hasFfmpeg()) return null;
   return once(`t:${asset.id}`, async () => {
     if (fs.existsSync(out)) return out;
-    fs.mkdirSync(THUMB_DIR, { recursive: true });
+    fs.mkdirSync(thumbDir(), { recursive: true });
     const tmp = `${out}.${process.pid}.tmp.jpg`;
     try {
       await runFfmpeg(['-y', '-v', 'error', '-i', srcPath, '-vf', scaleFilter(THUMB_MAX), '-frames:v', '1', '-q:v', '4', tmp], undefined, 60000);
@@ -86,9 +87,9 @@ export async function referenceBytes(asset, srcPath, signal) {
   if (!heavy || !hasFfmpeg()) return { buf: fs.readFileSync(srcPath), mime: asset.mime, ext };
   const keepAlpha = /png|webp/.test(asset.mime || '');
   const outExt = keepAlpha ? 'png' : 'jpg';
-  const out = path.join(REF_DIR, `${asset.id}-${REF_MAX}.${outExt}`);
+  const out = path.join(refDir(), `${asset.id}-${REF_MAX}.${outExt}`);
   const ok = fs.existsSync(out) || await once(`r:${asset.id}`, async () => {
-    fs.mkdirSync(REF_DIR, { recursive: true });
+    fs.mkdirSync(refDir(), { recursive: true });
     const tmp = `${out}.${process.pid}.tmp.${outExt}`;
     const args = ['-y', '-v', 'error', '-i', srcPath, '-vf', scaleFilter(REF_MAX), '-frames:v', '1', ...(keepAlpha ? [] : ['-q:v', '2']), tmp];
     try { await runFfmpeg(args, signal, 120000); fs.renameSync(tmp, out); return true; } catch { fs.rmSync(tmp, { force: true }); return false; }
@@ -99,8 +100,8 @@ export async function referenceBytes(asset, srcPath, signal) {
 
 export function removeDerived(assetId) {
   fs.rmSync(thumbFile(assetId), { force: true });
-  for (const e of ['jpg', 'png']) fs.rmSync(path.join(REF_DIR, `${assetId}-${REF_MAX}.${e}`), { force: true });
-  for (const f of [`${assetId}-v720.mp4`, `${assetId}-a.mp3`]) fs.rmSync(path.join(REF_DIR, f), { force: true });
+  for (const e of ['jpg', 'png']) fs.rmSync(path.join(refDir(), `${assetId}-${REF_MAX}.${e}`), { force: true });
+  for (const f of [`${assetId}-v720.mp4`, `${assetId}-a.mp3`]) fs.rmSync(path.join(refDir(), f), { force: true });
 }
 
 // ------------------------------------------------------------------ probing + reference copies + video tools
@@ -165,9 +166,9 @@ export async function referenceVideo(asset, srcPath, signal) {
   const info = await probeMedia(srcPath, signal);
   const light = /mp4/.test(asset.mime || '') && asset.bytes <= REF_VIDEO_MAX_BYTES && (!info || (info.vcodec === 'h264' && Math.max(info.width || 0, info.height || 0) <= 1920));
   if (light || !hasFfmpeg()) return { buf: fs.readFileSync(srcPath), mime: asset.mime, ext: path.extname(asset.file).slice(1).toLowerCase(), info };
-  const out = path.join(REF_DIR, `${asset.id}-v720.mp4`);
+  const out = path.join(refDir(), `${asset.id}-v720.mp4`);
   const ok = fs.existsSync(out) || await once(`v:${asset.id}`, async () => {
-    fs.mkdirSync(REF_DIR, { recursive: true });
+    fs.mkdirSync(refDir(), { recursive: true });
     const tmp = `${out}.${process.pid}.tmp.mp4`;
     const args = ['-y', '-v', 'error', '-i', srcPath, '-vf', `${scaleFilter(1280)},scale=trunc(iw/2)*2:trunc(ih/2)*2`, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', ...(info?.hasAudio === false ? ['-an'] : ['-c:a', 'aac', '-b:a', '128k']), '-movflags', '+faststart', tmp];
     try { await runFfmpeg(args, signal, 15 * 60000); fs.renameSync(tmp, out); return true; } catch { fs.rmSync(tmp, { force: true }); return false; }
@@ -179,9 +180,9 @@ export async function referenceVideo(asset, srcPath, signal) {
 export async function referenceAudio(asset, srcPath, signal) {
   const ext = path.extname(asset.file).slice(1).toLowerCase();
   if ((/mpeg|wav/.test(asset.mime || '') && asset.bytes <= 15e6) || !hasFfmpeg()) return { buf: fs.readFileSync(srcPath), mime: asset.mime, ext };
-  const out = path.join(REF_DIR, `${asset.id}-a.mp3`);
+  const out = path.join(refDir(), `${asset.id}-a.mp3`);
   const ok = fs.existsSync(out) || await once(`a:${asset.id}`, async () => {
-    fs.mkdirSync(REF_DIR, { recursive: true });
+    fs.mkdirSync(refDir(), { recursive: true });
     const tmp = `${out}.${process.pid}.tmp.mp3`;
     try { await runFfmpeg(['-y', '-v', 'error', '-i', srcPath, '-vn', '-c:a', 'libmp3lame', '-b:a', '192k', tmp], signal, 5 * 60000); fs.renameSync(tmp, out); return true; } catch { fs.rmSync(tmp, { force: true }); return false; }
   }, true);
@@ -193,8 +194,8 @@ export async function referenceAudio(asset, srcPath, signal) {
 const ts = (s) => (Math.max(0, Number(s) || 0)).toFixed(3);
 export async function deriveMedia(op, { src, duration, t, start, end, audioSrc, mix = false, inputs = [] }, signal) {
   if (!hasFfmpeg()) throw new Error('ffmpeg est introuvable : installe-le pour utiliser les outils vidéo.');
-  fs.mkdirSync(REF_DIR, { recursive: true });
-  const tmpBase = path.join(REF_DIR, `derive-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  fs.mkdirSync(refDir(), { recursive: true });
+  const tmpBase = path.join(refDir(), `derive-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   const run = async (args, ext, ms = 10 * 60000) => {
     const out = `${tmpBase}.${ext}`;
     try { await runFfmpeg(['-y', '-v', 'error', ...args, out], signal, ms); return fs.readFileSync(out); } finally { fs.rmSync(out, { force: true }); }

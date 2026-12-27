@@ -4,6 +4,7 @@ import * as store from './store.mjs';
 import { deriveMedia, probeMedia, ensureThumb } from './media.mjs';
 import { publicAsset } from './jobs.mjs';
 import { HttpError, isSafeId, scrub } from './util.mjs';
+import { currentWorkspace } from './workspace.mjs';
 
 const deriving = new Set();
 export async function deriveAsset(body = {}) {
@@ -13,7 +14,7 @@ export async function deriveAsset(body = {}) {
   if (!ids.length) throw new HttpError(400, 'Fichier manquant');
   const srcAssets = ids.map((id) => store.getAsset(id));
   if (srcAssets.some((a) => a.kind !== 'video')) throw new HttpError(400, 'Ces outils s’appliquent aux vidéos.');
-  const key = JSON.stringify([op, ids, body.t, body.start, body.end, body.audioAssetId]);
+  const key = `${currentWorkspace().key}:${JSON.stringify([op, ids, body.t, body.start, body.end, body.audioAssetId])}`;
   if (deriving.has(key)) throw new HttpError(409, 'Opération déjà en cours sur ce fichier.');
   deriving.add(key);
   try {

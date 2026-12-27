@@ -10,7 +10,7 @@ import { ProviderError, scrub, sleep, isPublicHttpsUrl } from '../util.mjs';
 import { getAsset, assetPath } from '../store.mjs';
 import { referenceBytes, referenceVideo, referenceAudio } from '../media.mjs';
 
-const ENV_NAMES = ['UPWOW_API_KEY', 'UPWOW_KEY'];
+const ENV_NAMES = ['VIDEOWISE_UPWOW_API_KEY', 'UPWOW_API_KEY', 'UPWOW_KEY'];
 const MIME_BY_EXT = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', aac: 'audio/aac', ogg: 'audio/ogg' };
 const KIND = { IMAGE: 'image', VIDEO: 'video', TEXT: 'text' };
 const parseJson = (text) => { try { return JSON.parse(text); } catch { return null; } };

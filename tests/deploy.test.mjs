@@ -70,3 +70,39 @@ test('FKM_PUBLIC_URL / FKM_ALLOWED_HOSTS authorise the public Host and Origin', 
   }, '{}');
   assert.equal(originBad.status, 403);
 });
+
+
+test('VIDEOWISE_* environment prefix works alone (FKM_ legacy still accepted)', async () => {
+  const altData = fs.mkdtempSync(path.join(os.tmpdir(), 'fkm-videowise-env-'));
+  const altPort = PORT + 1;
+  const altBase = `http://127.0.0.1:${altPort}`;
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (/^(FKM_|VIDEOWISE_)/.test(k)) delete env[k];
+  Object.assign(env, {
+    VIDEOWISE_DATA: altData, VIDEOWISE_NO_OPEN: '1', VIDEOWISE_HOST: '127.0.0.1',
+    VIDEOWISE_BASIC_USER: USER, VIDEOWISE_BASIC_PASSWORD: PASS,
+    VIDEOWISE_PUBLIC_URL: 'https://videowise.studio', VIDEOWISE_ALLOWED_HOSTS: 'www.videowise.studio',
+    VIDEOWISE_GOODAPI_IMAGE_KEY: 'sk-testvideowise0000000000000000',
+  });
+  const child = spawn(process.execPath, ['server.mjs', '--port', String(altPort), '--no-open'], { cwd: APP, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    let ready = false;
+    for (let i = 0; i < 80; i++) { try { const r = await fetch(`${altBase}/healthz`); if (r.ok) { ready = true; break; } } catch {} await new Promise((r) => setTimeout(r, 200)); }
+    assert.ok(ready, 'server with VIDEOWISE_* env did not start');
+    assert.equal((await fetch(`${altBase}/api/session`)).status, 401);
+    assert.equal((await fetch(`${altBase}/api/session`, { headers: { Authorization: AUTH } })).status, 200);
+    const s = await fetch(`${altBase}/api/settings`, { headers: { Authorization: AUTH } });
+    assert.equal(s.status, 200);
+    const settings = await s.json();
+    assert.equal(settings.providers.goodapi.keys.image.found, true, 'VIDEOWISE_GOODAPI_IMAGE_KEY doit être lu');
+    assert.equal(settings.providers.goodapi.keys.image.preview.includes('sk-testvideowise0000000000000000'), false);
+    const host = await new Promise((resolve, reject) => {
+      const q = http.request({ host: '127.0.0.1', port: altPort, path: '/api/session', headers: { Host: 'videowise.studio', Authorization: AUTH } }, (r) => { r.resume(); resolve(r.statusCode); });
+      q.on('error', reject); q.end();
+    });
+    assert.equal(host, 200);
+  } finally {
+    if (child.exitCode === null) { child.kill(); await new Promise((r) => child.once('exit', r)); }
+    fs.rmSync(altData, { recursive: true, force: true });
+  }
+});

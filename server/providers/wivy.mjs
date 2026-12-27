@@ -12,6 +12,7 @@ import { resolveKey } from '../settings.mjs';
 import { ProviderError, scrub, sleep, isPublicHttpsUrl } from '../util.mjs';
 import { getAsset, assetPath } from '../store.mjs';
 import { referenceBytes, referenceVideo, referenceAudio } from '../media.mjs';
+import { currentWorkspace } from '../workspace.mjs';
 
 const MIME_BY_EXT = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', aac: 'audio/aac', ogg: 'audio/ogg' };
 const MODE_LABELS = {
@@ -507,7 +508,7 @@ export function parseWivyAudioMode(item, modeObj) {
 }
 
 // ------------------------------------------------------------------ provider instance
-export function createWivyProvider(getConf, { name = 'wivy', label = 'Wivy', type = 'wivy', env = 'WIVY_API_KEY', defaultBase = 'https://wivy.ai' } = {}) {
+export function createWivyProvider(getConf, { name = 'wivy', label = 'Wivy', type = 'wivy', env = ['VIDEOWISE_WIVY_API_KEY', 'WIVY_API_KEY'], defaultBase = 'https://wivy.ai' } = {}) {
   const conf = () => getConf() || {};
   const origin = () => {
     let b = String(conf().baseUrl || defaultBase).trim().replace(/\/+$/, '');
@@ -815,6 +816,7 @@ export function createWivyProvider(getConf, { name = 'wivy', label = 'Wivy', typ
     const ticket = {
       token, quoteId: q.id, maximum: q.maximum, estimate: q.estimate, currency: q.currency, expiresAt: q.expiresAt,
       kind: model.kind, mode, modelId: model.model, modelKey: model.id, input, finalPrompt, params, refs: (items || []).map((i) => i.assetId),
+      workspaceKey: currentWorkspace().key, userId: currentWorkspace().userId || null,
       createdAt: Date.now(), claimed: false,
     };
     tickets.set(token, ticket);
@@ -826,7 +828,7 @@ export function createWivyProvider(getConf, { name = 'wivy', label = 'Wivy', typ
     if (input[mi.targetLangKey]) details.targetLang = input[mi.targetLangKey];
     return { ok: true, token, id: q.id, maximum: q.maximum, estimate: q.estimate, currency: q.currency, expiresAt: q.expiresAt, kind: model.kind, mode, model: model.model, modelLabel: model.label, ...details };
   }
-  function lookupQuote(token) { pruneTickets(); return typeof token === 'string' ? tickets.get(token) || null : null; }
+  function lookupQuote(token) { pruneTickets(); const t = typeof token === 'string' ? tickets.get(token) || null : null; if (!t) return null; if (t.workspaceKey && t.workspaceKey !== currentWorkspace().key) return null; return t; }
   function claimQuote(token) { const t = lookupQuote(token); if (!t || t.claimed) return null; t.claimed = true; return t; }
 
   async function submitQuote(job, ctx, quoteId, maximum) {

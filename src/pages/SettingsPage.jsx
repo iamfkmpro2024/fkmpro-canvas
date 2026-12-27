@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, XCircle, FolderOpen, RefreshCw, KeyRound, PlugZap, HardDrive, ShieldCheck, Bot, Zap, ListChecks, Plus, Trash2, ChevronRight } from 'lucide-react';
+import { CheckCircle2, XCircle, FolderOpen, RefreshCw, KeyRound, PlugZap, HardDrive, ShieldCheck, Bot, Zap, ListChecks, Plus, Trash2, ChevronRight, Coins } from 'lucide-react';
 import { API } from '../api.js';
 import { useApp, loadCatalog, loadSettings, toast, setState, setDirtyPage, confirmDialog } from '../store.js';
 import { ModelPicker } from '../pickers.jsx';
 import { Modal, Spinner } from '../ui.jsx';
 import { cx, fmtBytes, fmtNum, fmtMoney, uid } from '../util.js';
+import WorkspacePanel from './WorkspacePanel.jsx';
 
 // How the agent works (autonomous with a budget per request, or step by step), as the settings say.
 const agentModeOf = (s) => ({ mode: s?.agent?.mode === 'guided' ? 'guided' : 'auto', budget: s?.agent?.budget ?? 5, autoMaxSteps: s?.agent?.autoMaxSteps || 150 });
@@ -51,6 +52,10 @@ function keysFound(type, info) {
 export default function SettingsPage({ route }) {
   const settings = useApp('settings');
   const catalog = useApp('catalog');
+  const auth = useApp('auth');
+  const platformAdmin = settings ? settings.access?.platform !== false : false;
+  const saasMode = !!settings?.access?.workspaceKey && settings.access.workspaceKey !== 'local';
+  const canWriteWorkspace = settings?.access?.workspaceWrite !== false;
   const [form, setForm] = useState(null);
   const storageRef = useRef(null);
   const savedRef = useRef(null); // form as saved, kept from the first change until the next save
@@ -66,15 +71,16 @@ export default function SettingsPage({ route }) {
   useEffect(() => { API.agentInfo().then((i) => setAgentModels(i.models || [])).catch(() => {}); }, []);
   useEffect(() => { if (modal?.kind === 'new') setNewApi(blankApi()); }, [modal]);
 
-  useEffect(() => { loadSettings(); API.stats().then(setStats).catch(() => {}); loadBalances(true); }, []);
+  useEffect(() => { loadSettings(); API.stats().then(setStats).catch(() => {}); }, []);
+  useEffect(() => { if (platformAdmin) loadBalances(true); }, [platformAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!settings || form) return;
-    const g = settings.providers.goodapi; const gu = settings.providers.guagu;
+    const g = settings.providers?.goodapi || {}; const gu = settings.providers?.guagu || {};
     setForm({
-      goodEnabled: g.enabled, goodBase: g.baseUrl,
-      keys: { image: { file: g.keys.image.file, key: '' }, text: { file: g.keys.text.file, key: '' }, video: { file: g.keys.video.file, key: '' } },
-      guaguEnabled: gu.enabled, guaguBase: gu.baseUrl, guaguKey: { file: gu.key.file, key: '' },
-      demoEnabled: settings.providers.demo.enabled,
+      goodEnabled: g.enabled !== false, goodBase: g.baseUrl || '',
+      keys: { image: { file: g.keys?.image?.file || '', key: '' }, text: { file: g.keys?.text?.file || '', key: '' }, video: { file: g.keys?.video?.file || '', key: '' } },
+      guaguEnabled: gu.enabled !== false, guaguBase: gu.baseUrl || '', guaguKey: { file: gu.key?.file || '', key: '' },
+      demoEnabled: settings.providers?.demo?.enabled !== false,
       customApis: (settings.customProviders || []).map((cp) => ({
         id: cp.id, type: cp.type === 'guagu' || cp.type === 'zhiying' || cp.type === 'wivy' || cp.type === 'upup' ? cp.type : 'goodapi', label: cp.label || '', enabled: !!cp.enabled, baseUrl: cp.baseUrl || '',
         ...(cp.type !== 'goodapi'
@@ -84,7 +90,8 @@ export default function SettingsPage({ route }) {
       agent: { modelId: settings.agent?.modelId || 'goodapi:gpt-5.6-terra', roots: (settings.agent?.roots || []).join('\n'), ...agentModeOf(settings), confirmGenerations: settings.agent?.confirmGenerations !== false, maxSteps: settings.agent?.maxSteps || 16, userName: settings.agent?.userName || '', about: settings.agent?.about || '' },
       place: settings.place || '',
       storage: (() => { const st = settings.storage || {}; return { enabled: !!st.enabled, endpoint: st.endpoint || '', region: st.region || 'auto', bucket: st.bucket || '', pathStyle: st.pathStyle !== false, prefix: st.prefix || 'fkm-refs/', expiresMinutes: st.expiresMinutes || 360, deleteAfter: st.deleteAfter !== false, accessKeyId: { file: st.accessKeyId?.file || '', key: '' }, secretAccessKey: { file: st.secretAccessKey?.file || '', key: '' } }; })(),
-      defaults: { ...settings.defaults }, confirmAbove: settings.confirmAbove, concurrency: { ...settings.concurrency },
+      defaults: { ...(settings.defaults || {}) }, confirmAbove: settings.confirmAbove ?? 1, concurrency: { ...(settings.concurrency || {}) },
+      saas: { ...(settings.saas || {}), creditsPerUnit: { ...(settings.saas?.creditsPerUnit || {}) } },
     });
     agentInit.current = agentModeOf(settings);
   }, [settings, form]);
@@ -132,32 +139,37 @@ export default function SettingsPage({ route }) {
   async function save(f = form, { close = false } = {}) {
     setSaving(true);
     try {
-      const next = await API.saveSettings({
-        providers: {
-          goodapi: { enabled: f.goodEnabled, baseUrl: f.goodBase, keys: { image: keyPatch(f.keys.image), text: keyPatch(f.keys.text), video: keyPatch(f.keys.video) } },
-          guagu: { enabled: f.guaguEnabled, baseUrl: f.guaguBase, key: keyPatch(f.guaguKey) },
-          demo: { enabled: f.demoEnabled },
-        },
-        customProviders: (f.customApis || []).map((a) => ({
-          id: a.id, type: a.type, label: a.label, enabled: !!a.enabled, baseUrl: a.baseUrl,
-          ...(a.type !== 'goodapi' ? { key: keyPatch(a.key) } : { keys: { image: keyPatch(a.keys.image), text: keyPatch(a.keys.text), video: keyPatch(a.keys.video) } }),
-        })),
+      const payload = {
         agent: {
-          modelId: f.agent.modelId, roots: f.agent.roots.split(/\r?\n/).map((x) => x.trim()).filter(Boolean), confirmGenerations: f.agent.confirmGenerations, maxSteps: Number(f.agent.maxSteps) || 16, userName: f.agent.userName, about: f.agent.about,
+          modelId: f.agent.modelId, roots: saasMode ? [] : f.agent.roots.split(/\r?\n/).map((x) => x.trim()).filter(Boolean), confirmGenerations: f.agent.confirmGenerations, maxSteps: Number(f.agent.maxSteps) || 16, userName: f.agent.userName, about: f.agent.about,
           ...(f.agent.mode !== agentInit.current?.mode ? { mode: f.agent.mode } : {}),
           ...(String(f.agent.budget).trim() !== '' && Number.isFinite(Number(String(f.agent.budget).replace(',', '.'))) && String(f.agent.budget) !== String(agentInit.current?.budget) ? { budget: Number(String(f.agent.budget).replace(',', '.')) } : {}),
           ...(String(f.agent.autoMaxSteps) !== String(agentInit.current?.autoMaxSteps) ? { autoMaxSteps: Number(f.agent.autoMaxSteps) || 150 } : {}),
         },
         place: f.place,
-        storage: { ...f.storage, expiresMinutes: Number(f.storage.expiresMinutes), accessKeyId: keyPatch(f.storage.accessKeyId), secretAccessKey: keyPatch(f.storage.secretAccessKey) },
-        defaults: f.defaults, confirmAbove: Number(f.confirmAbove), concurrency: f.concurrency,
-      });
+        defaults: f.defaults, confirmAbove: Number(f.confirmAbove),
+      };
+      if (platformAdmin) {
+        payload.providers = {
+          goodapi: { enabled: f.goodEnabled, baseUrl: f.goodBase, keys: { image: keyPatch(f.keys.image), text: keyPatch(f.keys.text), video: keyPatch(f.keys.video) } },
+          guagu: { enabled: f.guaguEnabled, baseUrl: f.guaguBase, key: keyPatch(f.guaguKey) },
+          demo: { enabled: f.demoEnabled },
+        };
+        payload.customProviders = (f.customApis || []).map((a) => ({
+          id: a.id, type: a.type, label: a.label, enabled: !!a.enabled, baseUrl: a.baseUrl,
+          ...(a.type !== 'goodapi' ? { key: keyPatch(a.key) } : { keys: { image: keyPatch(a.keys.image), text: keyPatch(a.keys.text), video: keyPatch(a.keys.video) } }),
+        }));
+        payload.storage = { ...f.storage, expiresMinutes: Number(f.storage.expiresMinutes), accessKeyId: keyPatch(f.storage.accessKeyId), secretAccessKey: keyPatch(f.storage.secretAccessKey) };
+        payload.concurrency = f.concurrency;
+        if (f.saas) payload.saas = f.saas;
+      }
+      const next = await API.saveSettings(payload);
       setState({ settings: next });
       setForm((cur) => clearKeyInputs(cur));
       savedRef.current = null;
       toast('Paramètres enregistrés', 'success');
       loadCatalog(true);
-      loadBalances(true);
+      if (platformAdmin) loadBalances(true);
       if (close) setModal(null);
       return true;
     } catch (e) { toast(e.message, 'error'); return false; } finally { setSaving(false); }
@@ -195,7 +207,7 @@ export default function SettingsPage({ route }) {
     loadBalances(true);
   }
   const TestResult = ({ name }) => { const t = tests[name]; if (!t) return null; if (t.loading) return <span className="muted row gap6"><Spinner size={14} />Test en cours…</span>; return <span className={cx('test-result', t.ok ? 'ok' : 'ko')}>{t.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}{t.message}</span>; };
-  const p = settings.providers;
+  const p = settings.providers || {};
   const cpInfo = Object.fromEntries((settings.customProviders || []).map((x) => [x.id, x]));
   const balOf = (id) => {
     const list = balances?.providers;
@@ -205,8 +217,8 @@ export default function SettingsPage({ route }) {
     return null;
   };
   const cards = [
-    { id: 'goodapi', kind: 'builtin', type: 'goodapi', label: 'GoodAPI', desc: 'Passerelle compatible OpenAI : images (GPT Image, Nano Banana, Seedream…), texte (GPT‑5.6/6), vidéo (Seedance, Veo). Une clé par usage.', enabled: form.goodEnabled, baseUrl: form.goodBase, keyFound: Object.values(p.goodapi.keys).filter((k) => k.found).length, keyTotal: 3 },
-    { id: 'guagu', kind: 'builtin', type: 'guagu', label: 'Guagu', desc: 'GPT Image 2.5 et les variantes Seedance 2.5 / Wan 4 de Guagu Studio. Commandes idempotentes : jamais de double débit en cas de coupure.', enabled: form.guaguEnabled, baseUrl: form.guaguBase, keyFound: p.guagu.key.found ? 1 : 0, keyTotal: 1 },
+    { id: 'goodapi', kind: 'builtin', type: 'goodapi', label: 'GoodAPI', desc: 'Passerelle compatible OpenAI : images (GPT Image, Nano Banana, Seedream…), texte (GPT‑5.6/6), vidéo (Seedance, Veo). Une clé par usage.', enabled: form.goodEnabled, baseUrl: form.goodBase, keyFound: Object.values(p.goodapi?.keys || {}).filter((k) => k.found).length, keyTotal: 3 },
+    { id: 'guagu', kind: 'builtin', type: 'guagu', label: 'Guagu', desc: 'GPT Image 2.5 et les variantes Seedance 2.5 / Wan 4 de Guagu Studio. Commandes idempotentes : jamais de double débit en cas de coupure.', enabled: form.guaguEnabled, baseUrl: form.guaguBase, keyFound: p.guagu?.key?.found ? 1 : 0, keyTotal: 1 },
     ...(form.customApis || []).map((a) => ({
       id: a.id, kind: 'custom', type: a.type, label: a.label || TYPE_LABEL[a.type], desc: TYPE_DESC[a.type], enabled: a.enabled, baseUrl: a.baseUrl,
       keyFound: keysFound(a.type, cpInfo[a.id]), keyTotal: a.type === 'goodapi' ? 3 : 1,
@@ -252,9 +264,13 @@ export default function SettingsPage({ route }) {
 
   return (
     <div className="listing settings">
-      <div className="listing-head"><div><h1>Paramètres</h1><p className="muted">Tes clés restent sur ce PC : elles sont lues par le serveur local et ne sont jamais envoyées au navigateur.</p></div>
-        <button type="button" className="btn primary" onClick={() => save()} disabled={saving}>{saving && <Spinner size={15} />}Enregistrer</button></div>
+      <div className="listing-head"><div><h1>Paramètres</h1><p className="muted">{platformAdmin ? (saasMode ? 'Réglages de plateforme (clés fournisseurs, stockage, tarification) et préférences de votre espace de travail.' : 'Tes clés restent sur ce PC : elles sont lues par le serveur local et ne sont jamais envoyées au navigateur.') : 'Préférences de votre espace de travail. Les clés API et le stockage sont gérés par l’administrateur de la plateforme.'}</p></div>
+        <button type="button" className="btn primary" onClick={() => save()} disabled={saving || !canWriteWorkspace} title={!canWriteWorkspace ? 'Seuls les propriétaires ou admins de l’espace peuvent modifier ces réglages.' : undefined}>{saving && <Spinner size={15} />}Enregistrer</button></div>
 
+      {auth?.enabled && <WorkspacePanel />}
+      {!canWriteWorkspace && <p className="auth-error" style={{ maxWidth: 680 }}>Vous êtes membre de cet espace : les réglages partagés sont en lecture seule.</p>}
+
+      {platformAdmin && (<>
       <section className="api-section">
         <div className="api-section-head">
           <div><h2>APIs disponibles</h2><p className="muted">Une carte par API configurée. Clique sur une carte pour ouvrir ses paramètres ; ajoute autant d’API que tu veux.</p></div>
@@ -371,6 +387,7 @@ export default function SettingsPage({ route }) {
         </div>
       </Modal>
 
+      </>)}
       <section className="card">
         <div className="card-head"><div><h2><Bot size={18} /> Agent IA</h2><p className="muted">Le chat de l’application (bouton « Agent » ou touche A) : il utilise tes modèles de chat GoodAPI (GPT, Claude, Muse…), crée et relie des nœuds, prépare des scènes, lance des générations <b>selon le mode choisi ci-dessous</b>, et lit / importe des fichiers <b>uniquement</b> dans les dossiers ci-dessous (jamais de suppression, d’écriture ni de commande ; les fichiers de clés restent inaccessibles).</p></div></div>
         <div className="agent-modes">
@@ -400,11 +417,15 @@ export default function SettingsPage({ route }) {
           <label className="field inline"><span>Ton prénom (l’agent s’adresse à toi)</span><input className="input" maxLength={60} value={form.agent.userName} placeholder="facultatif" onChange={(e) => set({ agent: { ...form.agent, userName: e.target.value } })} /></label>
           <label className="field inline grow"><span>Contexte (activité, ville…)</span><input className="input wide" maxLength={200} value={form.agent.about} placeholder="ex. studio d’architecture à Lyon" onChange={(e) => set({ agent: { ...form.agent, about: e.target.value } })} /></label>
         </div>
+        {!saasMode && (<>
         <label className="field"><span>Dossiers du PC accessibles à l’agent (un par ligne, lecture et import seulement)</span>
           <textarea className="input" rows={5} value={form.agent.roots} onChange={(e) => set({ agent: { ...form.agent, roots: e.target.value } })} placeholder={'C:\\Users\\…\\Pictures\nD:\\Projets'} spellCheck={false} /></label>
         <p className="muted tiny">Vide = Documents, Images, Vidéos, Téléchargements et Bureau. Les dossiers système (Windows, Program Files, AppData) sont refusés ; les fichiers cachés et les fichiers de clés ne sont jamais lisibles. Le chat est facturé au token par GoodAPI (sauf « Démo agent ») : le coût de chaque réponse s’affiche dans le panneau. Les <b>skills</b> (procédures réutilisables, tag <code>/nom</code>) se gèrent avec le bouton ≡ du panneau Agent ; ils sont enregistrés dans data/skills.</p>
+        </>)}
+        {saasMode && <p className="muted tiny">En mode SaaS, l’agent travaille uniquement sur les canevas et fichiers de votre espace de travail (pas d’accès aux dossiers du serveur). Les <b>skills</b> se gèrent avec le bouton ≡ du panneau Agent.</p>}
       </section>
 
+      {platformAdmin && (
       <section className="card" id="storage" ref={storageRef}>
         <div className="card-head"><div><h2>Stockage privé des références (GoodAPI vidéo)</h2><p className="muted">GoodAPI n’accepte les images, vidéos et audios de référence que sous forme de <b>liens HTTPS</b>. Pour ne jamais publier tes fichiers, l’application les copie dans <b>ton</b> compartiment privé compatible S3 (Cloudflare R2, AWS S3, Backblaze B2, MinIO…), sous un nom aléatoire, et donne à GoodAPI un <b>lien signé qui expire</b>, vérifié avant l’envoi ; la copie est supprimée après la génération. Guagu n’en a pas besoin (envoi officiel).</p></div>
           <label className="switch"><input type="checkbox" checked={form.storage.enabled} onChange={(e) => set({ storage: { ...form.storage, enabled: e.target.checked } })} /><span />Activé</label></div>
@@ -423,7 +444,26 @@ export default function SettingsPage({ route }) {
         <div className="row gap8"><button type="button" className="btn ghost" onClick={testStorage}><HardDrive size={15} />Tester le stockage</button><span className="muted tiny">Enregistre d’abord. Le test envoie 16 octets, les relit par lien signé, vérifie que l’accès sans signature est refusé, puis les supprime.</span></div>
         <div className="row gap8"><TestResult name="storage" />{tests.storage?.ok && tests.storage.private === false && <span className="test-result ko"><ShieldCheck size={14} />Compartiment public ?</span>}</div>
       </section>
+      )}
 
+      {platformAdmin && saasMode && (
+      <section className="card">
+        <div className="card-head"><div><h2><Coins size={18} /> Tarification et quotas SaaS</h2><p className="muted">Conversion des coûts fournisseurs en crédits SaaS, crédits offerts à l’inscription, allocation mensuelle et quotas par défaut des espaces de travail. Les dépassements par espace se règlent dans <a href="#/admin">Administration</a>.</p></div></div>
+        <div className="defaults">
+          <label className="field"><span>Crédits offerts à l’inscription</span><input className="input num" type="number" min="0" step="0.01" value={form.saas.signupCredits ?? 0} onChange={(e) => set({ saas: { ...form.saas, signupCredits: e.target.value } })} /></label>
+          <label className="field"><span>Allocation mensuelle</span><input className="input num" type="number" min="0" step="0.01" value={form.saas.monthlyCredits ?? 0} onChange={(e) => set({ saas: { ...form.saas, monthlyCredits: e.target.value } })} /></label>
+          <label className="field"><span>Coût d’un appel texte (assist / chat)</span><input className="input num" type="number" min="0" step="0.01" value={form.saas.textRequestCredits ?? 0} onChange={(e) => set({ saas: { ...form.saas, textRequestCredits: e.target.value } })} /></label>
+          <label className="field"><span>Coût si prix fournisseur inconnu</span><input className="input num" type="number" min="0" step="0.01" value={form.saas.unknownPriceCredits ?? 0} onChange={(e) => set({ saas: { ...form.saas, unknownPriceCredits: e.target.value } })} /></label>
+          <label className="field"><span>Crédits par crédit fournisseur (cr)</span><input className="input num" type="number" min="0" step="0.01" value={form.saas.creditsPerUnit?.cr ?? 1} onChange={(e) => set({ saas: { ...form.saas, creditsPerUnit: { ...form.saas.creditsPerUnit, cr: e.target.value } } })} /></label>
+          <label className="field"><span>Crédits par USD / EUR ($, €)</span><input className="input num" type="number" min="0" step="0.01" value={form.saas.creditsPerUnit?.['$'] ?? 100} onChange={(e) => set({ saas: { ...form.saas, creditsPerUnit: { ...form.saas.creditsPerUnit, $: e.target.value, '€': e.target.value } } })} /></label>
+          <label className="field"><span>Crédits par point (pts)</span><input className="input num" type="number" min="0" step="0.01" value={form.saas.creditsPerUnit?.pts ?? 1} onChange={(e) => set({ saas: { ...form.saas, creditsPerUnit: { ...form.saas.creditsPerUnit, pts: e.target.value } } })} /></label>
+          <label className="field"><span>Quota générations / jour (0 = illimité)</span><input className="input num" type="number" min="0" value={form.saas.dailyJobsLimit ?? 20} onChange={(e) => set({ saas: { ...form.saas, dailyJobsLimit: e.target.value } })} /></label>
+          <label className="field"><span>Quota générations / mois (0 = illimité)</span><input className="input num" type="number" min="0" value={form.saas.monthlyJobsLimit ?? 300} onChange={(e) => set({ saas: { ...form.saas, monthlyJobsLimit: e.target.value } })} /></label>
+          <label className="field"><span>Générations simultanées max / espace</span><input className="input num" type="number" min="1" value={form.saas.maxConcurrentJobs ?? 4} onChange={(e) => set({ saas: { ...form.saas, maxConcurrentJobs: e.target.value } })} /></label>
+        </div>
+        <p className="muted tiny">Les prix fournisseurs restent en unités natives (cr, $, pts) pour le catalogue ; chaque génération est convertie et débitée en crédits SaaS au moment de la création. Les réservations non consommées sont libérées, les échecs ambigus restent en revue dans Administration.</p>
+      </section>
+      )}
       <section className="card">
         <div className="card-head"><div><h2>Génération</h2><p className="muted">Modèles proposés par défaut et garde-fou sur les dépenses.</p></div>
           <button type="button" className="btn ghost" onClick={() => loadCatalog(true)}><RefreshCw size={15} />Actualiser le catalogue</button></div>
@@ -434,19 +474,21 @@ export default function SettingsPage({ route }) {
           ))}
         </div>
         <label className="field inline"><span>Lieu des projets</span><input className="input" maxLength={80} value={form.place} placeholder="ex. Lubumbashi, DR Congo" onChange={(e) => set({ place: e.target.value })} /><span className="muted tiny">utilisé par les préréglages « personnes » et « arbres » (en anglais de préférence)</span></label>
-        <label className="field inline"><span>Demander confirmation à partir de</span><input className="input num" type="number" min="0" step="0.1" value={form.confirmAbove} onChange={(e) => set({ confirmAbove: e.target.value })} /><span>crédits par génération</span></label>
-        <div className="field inline"><span>Générations simultanées</span>
+        <label className="field inline"><span>Demander confirmation à partir de</span><input className="input num" type="number" min="0" step="0.1" value={form.confirmAbove} onChange={(e) => set({ confirmAbove: e.target.value })} /><span>{saasMode ? 'crédits SaaS' : 'crédits'} par génération</span></label>
+        {platformAdmin && <div className="field inline"><span>Générations simultanées</span>
           {['image', 'video', 'audio', 'text'].map((k) => <label key={k} className="row gap6">{k === 'image' ? 'images' : k === 'video' ? 'vidéos' : k === 'audio' ? 'audios' : 'textes'}<input className="input num" type="number" min="1" max="8" value={form.concurrency[k] ?? 2} onChange={(e) => set({ concurrency: { ...form.concurrency, [k]: Number(e.target.value) } })} /></label>)}
-        </div>
+        </div>}
         {catalog && <p className="muted tiny">Catalogue : {catalog.image.length} modèles image · {catalog.video.length} vidéo · {(catalog.audio || []).length} audio · {catalog.text.length} texte. {Object.entries(catalog.providers).map(([k, v]) => `${v.label} ${v.disabled ? 'désactivé' : v.ok ? '✓' : `✗ ${v.error || ''}`}`).join(' · ')}</p>}
       </section>
 
+      {platformAdmin && !saasMode && (
       <section className="card">
         <div className="card-head"><div><h2>Stockage</h2><p className="muted">Canevas, fichiers et historique sont enregistrés dans ce dossier (sauvegarde-le pour tout conserver).</p></div>
           <button type="button" className="btn ghost" onClick={() => API.openDataFolder()}><FolderOpen size={15} />Ouvrir le dossier</button></div>
         <code className="path">{settings.dataDir}</code>
         {stats && <p className="muted tiny">{fmtBytes(stats.storage.bytes)} · {stats.storage.files} fichiers · {stats.canvases} canevas · {stats.assets} médias</p>}
       </section>
+      )}
     </div>
   );
 }

@@ -3,8 +3,9 @@ import { getSettings, resolveKey } from '../settings.mjs';
 import { ProviderError, scrub, sleep, downloadResult, isPublicHttpsUrl, toDataUrl, sniff } from '../util.mjs';
 import { goodapiImageCaps, goodapiVideoCaps, sizeFor, classicSize, videoSize, prettyModel, parseGoodapiPrice, frDescription, hasChinese } from '../models.mjs';
 import { goodapiVideoRefCaps } from '../refcaps.mjs';
+import { envNames, envValue } from '../env.mjs';
 
-const ENV = { image: 'FKM_GOODAPI_IMAGE_KEY', text: 'FKM_GOODAPI_TEXT_KEY', video: 'FKM_GOODAPI_VIDEO_KEY' };
+const ENV = { image: envNames('GOODAPI_IMAGE_KEY'), text: envNames('GOODAPI_TEXT_KEY'), video: envNames('GOODAPI_VIDEO_KEY') };
 export const kindOf = (id) => (/^(gpt-image|chatgpt-image|dall-e|gemini.*image|gemini-nano-banana|nano-banana|seedream|novelai|muse-image|flux|imagen|midjourney|mj)/i.test(id) ? 'image'
   : /^(seedance|veo|omni-flash|happywan|wan\d|kling|hailuo|sora|vidu|runway|pixverse)/i.test(id) ? 'video' : 'text');
 
@@ -224,8 +225,8 @@ function parseStatus(j) {
 // Token usage (quota units) and the gateway's quota per credit: used to tell, after a dropped connection,
 // whether GoodAPI debited a task (Seedance/HappyWan are debited at submission).
 let quotaUnit = { at: 0, v: 500000 };
-const AMBIGUOUS_WAIT_MS = Number(process.env.FKM_AMBIGUOUS_WAIT_MS) || 8000;
-const AMBIGUOUS_WATCH_MS = Number(process.env.FKM_AMBIGUOUS_WATCH_MS) || 240000; // the gateway may still be handling the request after our own timeout
+const AMBIGUOUS_WAIT_MS = Number(envValue('AMBIGUOUS_WAIT_MS')) || 8000;
+const AMBIGUOUS_WATCH_MS = Number(envValue('AMBIGUOUS_WATCH_MS')) || 240000; // the gateway may still be handling the request after our own timeout
 async function perCredit() {
   if (Date.now() - quotaUnit.at < 6 * 3600e3) return quotaUnit.v;
   try { const j = await (await fetch(base() + '/api/status', { signal: AbortSignal.timeout(15000) })).json(); const v = Number(j?.data?.quota_per_unit); quotaUnit = { at: Date.now(), v: v > 0 ? v : 500000 }; } catch { quotaUnit = { at: Date.now() - 6 * 3600e3 + 300e3, v: quotaUnit.v }; }
@@ -374,7 +375,7 @@ async function test() {
 // A rate limit, a busy gateway or a dropped connection BEFORE the first byte is retried after a pause (seconds, here
 // 3, 8, 20, 45; FKM_CHAT_RETRY_WAITS overrides): a long autonomous run must not stop for one 429. Nothing is retried
 // once text or a tool call has started to arrive, and a request that timed out is never repeated.
-const chatWaits = () => (process.env.FKM_CHAT_RETRY_WAITS || '3,8,20,45').split(',').map(Number).filter((n) => Number.isFinite(n) && n >= 0);
+const chatWaits = () => (envValue('CHAT_RETRY_WAITS', '3,8,20,45')).split(',').map(Number).filter((n) => Number.isFinite(n) && n >= 0);
 const CHAT_RETRY_STATUS = new Set([429, 500, 502, 503, 504]);
 async function chatStream({ model, messages, tools, toolChoice = 'auto', keyRole = 'text', signal, onDelta, onRetry, maxTokens = 4096, timeoutMs = 300000 }) {
   const key = creds(keyRole);

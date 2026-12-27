@@ -9,7 +9,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getSettings, DATA_DIR, agentMode, agentBudget } from './settings.mjs';
+import { getSettings, agentMode, agentBudget } from './settings.mjs';
+import { currentWorkspace, isSaasMode } from './workspace.mjs';
 import { getCatalog, findModel, PROVIDERS } from './catalog.mjs';
 import * as store from './store.mjs';
 import { publicAsset, listJobs, previewJob } from './jobs.mjs';
@@ -18,24 +19,31 @@ import { ensureDuration } from './transport.mjs';
 import { ensureThumb, probeMedia } from './media.mjs';
 import { HttpError, newId, isSafeId, scrub, sleep, sniff, readJsonSafe, writeJsonAtomic } from './util.mjs';
 import { chatStream, usedQuota, perCredit } from './providers/goodapi.mjs';
+import { chargeTextCall, refundTextCall } from './credits.mjs';
 import { REF_ROLES } from '../src/shared/multimodal.js';
 import { listSkills, getSkill, activeSkills } from './skills.mjs';
 import { findSkillTags, SKILL_LIMITS, SKILL_SLUG_RE } from '../src/shared/skills.js';
 
 // ------------------------------------------------------------------ conversations
-const DIR = path.join(DATA_DIR, 'agent');
-const INDEX = path.join(DIR, 'index.json');
-let index = null;
-const loadIndex = () => (index ||= (Array.isArray(readJsonSafe(INDEX, [])) ? readJsonSafe(INDEX, []) : []));
-const convFile = (id) => { if (!isSafeId(id)) throw new HttpError(400, 'Conversation invalide'); return path.join(DIR, `${id}.json`); };
+const dirOf = () => path.join(currentWorkspace().root, 'agent');
+const indexFile = () => path.join(dirOf(), 'index.json');
+const indexes = new Map(); // workspace key -> index array
+const loadIndex = () => {
+  const key = currentWorkspace().key;
+  let idx = indexes.get(key);
+  if (!idx) { const raw = readJsonSafe(indexFile(), []); idx = Array.isArray(raw) ? raw : []; indexes.set(key, idx); }
+  return idx;
+};
+const convFile = (id) => { if (!isSafeId(id)) throw new HttpError(400, 'Conversation invalide'); return path.join(dirOf(), `${id}.json`); };
 function saveConv(c) {
-  fs.mkdirSync(DIR, { recursive: true });
+  fs.mkdirSync(dirOf(), { recursive: true });
   writeJsonAtomic(convFile(c.id), c);
-  const i = loadIndex().findIndex((x) => x.id === c.id);
+  const idx = loadIndex();
+  const i = idx.findIndex((x) => x.id === c.id);
   const meta = { id: c.id, title: c.title, modelId: c.modelId, canvasId: c.canvasId || null, cost: Math.round((c.cost || 0) * 10000) / 10000, createdAt: c.createdAt, updatedAt: Date.now(), messages: c.messages.filter((m) => m.role === 'user' && !m.ui?.fromTool).length };
-  if (i >= 0) index[i] = meta; else index.unshift(meta);
-  index.sort((a, b) => b.updatedAt - a.updatedAt);
-  writeJsonAtomic(INDEX, index.slice(0, 500));
+  if (i >= 0) idx[i] = meta; else idx.unshift(meta);
+  idx.sort((a, b) => b.updatedAt - a.updatedAt);
+  writeJsonAtomic(indexFile(), idx.slice(0, 500));
 }
 export const listConversations = () => loadIndex();
 export function getConversation(id) {
@@ -45,8 +53,10 @@ export function getConversation(id) {
 }
 export function deleteConversation(id) {
   fs.rmSync(convFile(id), { force: true });
-  index = loadIndex().filter((x) => x.id !== id);
-  writeJsonAtomic(INDEX, index);
+  const idx = loadIndex();
+  const next = idx.filter((x) => x.id !== id);
+  indexes.set(currentWorkspace().key, next);
+  writeJsonAtomic(indexFile(), next);
 }
 export function patchConversation(id, body = {}) {
   const c = getConversation(id);
@@ -60,6 +70,7 @@ export function patchConversation(id, body = {}) {
 const HOME = os.homedir();
 export function defaultRoots() { return ['Documents', 'Pictures', 'Videos', 'Downloads', 'Desktop'].map((d) => path.join(HOME, d)).filter((p) => fs.existsSync(p)); }
 export function agentRoots() {
+  if (isSaasMode()) return []; // hosted SaaS: never expose the server filesystem to tenants
   const r = getSettings().agent?.roots;
   return (Array.isArray(r) && r.length ? r : defaultRoots()).map((p) => { try { return fs.realpathSync.native(path.resolve(p)); } catch { return null; } }).filter(Boolean);
 }
@@ -312,15 +323,21 @@ async function serverTool(name, a, run) {
 }
 
 // ------------------------------------------------------------------ runs
-const runs = new Map(); // runId -> { ctrl, pending: Map(callId -> { resolve, timer }) }
-export function submitToolResult(runId, callId, result) {
+const runs = new Map(); // runId -> { ctrl, wsKey, pending: Map(callId -> { resolve, timer }) }
+function ownRun(runId) {
   const run = runs.get(runId);
+  if (!run) return null;
+  if (run.wsKey && run.wsKey !== currentWorkspace().key) throw new HttpError(404, 'Exécution introuvable.');
+  return run;
+}
+export function submitToolResult(runId, callId, result) {
+  const run = ownRun(runId);
   const p = run?.pending.get(callId);
   if (!p) throw new HttpError(404, 'Plus rien n’attend ce résultat (agent arrêté ?).');
   run.pending.delete(callId); clearTimeout(p.timer); p.resolve(result ?? { ok: true });
   return { ok: true };
 }
-export function stopRun(runId) { const r = runs.get(runId); if (r) r.ctrl.abort(new Error('arrêté par l’utilisateur')); return { ok: true, stopped: !!r }; }
+export function stopRun(runId) { const r = ownRun(runId); if (r) r.ctrl.abort(new Error('arrêté par l’utilisateur')); return { ok: true, stopped: !!r }; }
 
 function systemPrompt(run) {
   const day = new Date().toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
@@ -564,7 +581,7 @@ export function agentModels(cat) {
 
 // A message written by the user while the agent works: read at its next step (or as soon as a wait ends).
 export function postRunMessage(runId, text) {
-  const run = runs.get(runId);
+  const run = ownRun(runId);
   if (!run) throw new HttpError(404, 'L’agent a terminé : ton message part comme une nouvelle demande.');
   const t = String(text || '').replace(/\r\n?/g, '\n').trim();
   if (!t) throw new HttpError(400, 'Message vide.');
@@ -588,19 +605,21 @@ export async function runAgent(req, res, body = {}) {
   const demo = modelId === 'demo:demo-agent';
   const model = demo ? null : await findModel(modelId);
   if (!demo && (!model || model.kind !== 'text' || model.provider !== 'goodapi')) throw new HttpError(400, 'Modèle de chat indisponible : choisis-en un dans la liste (jeton texte GoodAPI).');
+  const ws = currentWorkspace();
+  const busyKey = (id) => `${ws.key}:${id}`;
   let conv;
   if (body.conversationId) conv = getConversation(body.conversationId);
-  else { const t = Date.now(); conv = { id: newId('ag'), title: (String(body.message || '').trim() || atts[0]?.name || 'Fichiers').slice(0, 60), modelId, canvasId: null, cost: 0, createdAt: t, skills: [], messages: [] }; }
-  if (busy.has(conv.id)) throw new HttpError(409, 'L’agent travaille déjà dans cette conversation (autre onglet ?).');
+  else { const t = Date.now(); conv = { id: newId('ag'), workspaceId: ws.key, title: (String(body.message || '').trim() || atts[0]?.name || 'Fichiers').slice(0, 60), modelId, canvasId: null, cost: 0, createdAt: t, skills: [], messages: [] }; }
+  if (busy.has(busyKey(conv.id))) throw new HttpError(409, 'L’agent travaille déjà dans cette conversation (autre onglet ?).');
   conv.modelId = modelId;
-  if (isSafeId(body.canvasId)) conv.canvasId = body.canvasId;
+  if (isSafeId(body.canvasId)) { if (isSaasMode()) { try { store.getCanvas(body.canvasId); } catch { throw new HttpError(404, 'Canevas introuvable'); } } conv.canvasId = body.canvasId; }
   // skills tagged in the message stay active for the rest of the conversation
   const tagged = findSkillTags(message, new Set(listSkills().filter((k) => !k.error).map((k) => k.slug)));
   conv.skills = [...new Set([...(Array.isArray(conv.skills) ? conv.skills : []), ...tagged])].slice(-12);
   const mode = agentMode(s.agent);
   const runId = newId('run');
   const ctrl = new AbortController();
-  const run = { id: runId, ctrl, pending: new Map(), signal: ctrl.signal, conv, canvasId: isSafeId(body.canvasId) ? body.canvasId : null, canvasName: String(body.canvasName || '').slice(0, 120), selection: Array.isArray(body.selection) ? body.selection.slice(0, 20).map((x) => ({ id: String(x.id || '').slice(0, 60), title: String(x.title || '').slice(0, 80), type: String(x.type || '').slice(0, 10) })) : [], images: [], cache: new Map(), created: new Set(), skills: [], catalogue: [],
+  const run = { id: runId, wsKey: ws.key, userId: ws.userId || null, ctrl, pending: new Map(), signal: ctrl.signal, conv, canvasId: isSafeId(body.canvasId) ? body.canvasId : null, canvasName: String(body.canvasName || '').slice(0, 120), selection: Array.isArray(body.selection) ? body.selection.slice(0, 20).map((x) => ({ id: String(x.id || '').slice(0, 60), title: String(x.title || '').slice(0, 80), type: String(x.type || '').slice(0, 10) })) : [], images: [], cache: new Map(), created: new Set(), skills: [], catalogue: [],
     mode, budget: mode === 'auto' ? agentBudget(s.agent) : null, spent: { gen: 0, chat: 0 }, inbox: [], jobs: [], demo: null };
   // Budget of the request (autonomous mode): credits of the generations launched + chat measured on the text token.
   const left = () => (run.budget === null ? null : Math.max(0, run.budget - run.spent.gen - run.spent.chat));
@@ -617,7 +636,7 @@ export async function runAgent(req, res, body = {}) {
   // A closed or reloaded tab stops the run: only the response tells it (the request has already closed once its
   // body was read, so a listener on it would never fire).
   res.on?.('close', () => { if (!res.writableFinished && !ctrl.signal.aborted) ctrl.abort(new Error('fenêtre fermée')); });
-  runs.set(runId, run); busy.add(conv.id);
+  runs.set(runId, run); busy.add(busyKey(conv.id));
   // Asks the open app: canvas tools (run by the editor, may wait for a confirmation) and the budget question.
   const askClient = (id, name, args, extra = {}) => new Promise((resolve, reject) => {
     const onAbort = () => { clearTimeout(timer); run.pending.delete(id); reject(ctrl.signal.reason || new Error('arrêté')); };
@@ -631,7 +650,7 @@ export async function runAgent(req, res, body = {}) {
   let shownSkills = []; let before = null; let finalTurn = false; let asked = 0;
   let endReason = 'done'; // 'done' | 'limit' (step limit) | 'budget' (stopped at the budget question) | 'stopped' | 'error'
   const measureChat = async () => {
-    if (before === null || !Number.isFinite(before)) return;
+    if (isSaasMode() || before === null || !Number.isFinite(before)) return;
     try { const now = await usedQuota('text'); if (Number.isFinite(now)) run.spent.chat = Math.max(0, (now - before) / (await perCredit())); } catch { /* usage unknown: counted at the end */ }
   };
   try {
@@ -639,7 +658,7 @@ export async function runAgent(req, res, body = {}) {
     send('start', { runId, conversationId: conv.id, title: conv.title, skills: shownSkills, attachments: atts.map(({ text, ...t }) => t), mode, budget: budgetInfo() });
     run.firstIndex = conv.messages.length; // the request of this run (kept in view, see forModel)
     conv.messages.push({ role: 'user', content: message, ...(atts.length ? { attachments: atts } : {}) });
-    before = demo ? null : await usedQuota('text').catch(() => null);
+    before = demo || isSaasMode() ? null : await usedQuota('text').catch(() => null);
     const maxSteps = mode === 'auto' ? Math.max(20, Math.min(400, Number(s.agent?.autoMaxSteps) || 150)) : Math.max(2, Math.min(40, Number(s.agent?.maxSteps) || 16));
     const scripted = demo && mode === 'auto' && !isSkillRequest(message);
     for (let step = 0; ; step++) {
@@ -663,7 +682,21 @@ export async function runAgent(req, res, body = {}) {
       send('thinking', { step });
       let out;
       if (demo) { await sleep(400, ctrl.signal); out = finalTurn ? { content: 'Démo arrêtée : budget atteint.', tool_calls: [] } : scripted ? await demoAutoTurn(run, message) : await demoTurn(step, message, run, atts); if (out.content) send('delta', { text: out.content }); }
-      else out = await chatStream({ model: model.model, messages: await forModel(conv, run), tools: toolSchemas(mode), ...(finalTurn ? { toolChoice: 'none' } : {}), keyRole: model.keyRole || 'text', signal: ctrl.signal, onDelta: (t) => send('delta', { text: t }), onRetry: ({ why, wait, attempt, of }) => send('info', { text: `Le modèle ne répond pas (${why}) : nouvel essai dans ${wait} s (${attempt}/${of}).` }) });
+      else if (isSaasMode()) {
+        const charge = await chargeTextCall({ workspaceKey: ws.key, userId: ws.userId || null, reason: 'agent_chat', agentRunId: runId, modelId: model.id });
+        run.spent.chat += charge.credits;
+        conv.cost = (conv.cost || 0) + charge.credits;
+        send('budget', budgetInfo());
+        send('usage', { credits: charge.credits, total: Math.round((conv.cost || 0) * 10000) / 10000 });
+        try {
+          out = await chatStream({ model: model.model, messages: await forModel(conv, run), tools: toolSchemas(mode), ...(finalTurn ? { toolChoice: 'none' } : {}), keyRole: model.keyRole || 'text', signal: ctrl.signal, onDelta: (t) => send('delta', { text: t }), onRetry: ({ why, wait, attempt, of }) => send('info', { text: `Le modèle ne répond pas (${why}) : nouvel essai dans ${wait} s (${attempt}/${of}).` }) });
+        } catch (e) {
+          if (charge.micro) await refundTextCall({ workspaceKey: ws.key, userId: ws.userId || null, reason: 'agent_chat_failed', agentRunId: runId, amountMicro: charge.micro }).catch(() => {});
+          run.spent.chat = Math.max(0, run.spent.chat - charge.credits);
+          conv.cost = Math.max(0, (conv.cost || 0) - charge.credits);
+          throw e;
+        }
+      } else out = await chatStream({ model: model.model, messages: await forModel(conv, run), tools: toolSchemas(mode), ...(finalTurn ? { toolChoice: 'none' } : {}), keyRole: model.keyRole || 'text', signal: ctrl.signal, onDelta: (t) => send('delta', { text: t }), onRetry: ({ why, wait, attempt, of }) => send('info', { text: `Le modèle ne répond pas (${why}) : nouvel essai dans ${wait} s (${attempt}/${of}).` }) });
       if (finalTurn) out.tool_calls = []; // last answer: a summary, no more actions
       conv.messages.push({ role: 'assistant', content: out.content || '', ...(out.tool_calls.length ? { tool_calls: out.tool_calls } : {}) });
       send('assistant_end', {});
@@ -688,7 +721,8 @@ export async function runAgent(req, res, body = {}) {
         // a generation launched: its price (the server's own estimate) counts in the request's budget
         if (name === 'generate' && result && isSafeId(result.jobId)) {
           run.jobs.push(result.jobId);
-          const amount = listJobs({ ids: [result.jobId] })[0]?.estimate?.amount;
+          const jobOut = listJobs({ ids: [result.jobId] })[0];
+          const amount = isSaasMode() ? (jobOut?.saas?.credits ?? result?.saas?.credits) : jobOut?.estimate?.amount;
           if (Number.isFinite(amount)) run.spent.gen += amount;
           result = { ...result, cost: Number.isFinite(amount) ? amount : 'inconnu', ...(mode === 'auto' && run.budget !== null ? { budgetLeft: r3(left()) } : {}) };
           if (mode === 'auto') send('budget', budgetInfo());
@@ -710,9 +744,9 @@ export async function runAgent(req, res, body = {}) {
   } finally {
     clearInterval(ping);
     for (const p of run.pending.values()) clearTimeout(p.timer);
-    runs.delete(runId); busy.delete(conv.id);
+    runs.delete(runId); busy.delete(busyKey(conv.id));
     if (run.inbox.length) send('unread', { texts: run.inbox.splice(0) }); // written as it finished: the panel sends them again
-    if (before !== null && Number.isFinite(before)) {
+    if (!isSaasMode() && before !== null && Number.isFinite(before)) {
       try { const after = await usedQuota('text'); const spent = Math.max(0, (after - before) / (await perCredit())); run.spent.chat = spent; conv.cost = (conv.cost || 0) + spent; send('usage', { credits: Math.round(spent * 10000) / 10000, total: Math.round(conv.cost * 10000) / 10000 }); } catch { /* usage unknown */ }
     }
     if (mode === 'auto') send('budget', { ...budgetInfo(), final: true });

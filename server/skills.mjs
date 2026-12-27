@@ -3,26 +3,27 @@
 // "/nom" in the agent chat. Deleting or replacing a skill keeps the previous file in data/skills/corbeille.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR } from './settings.mjs';
+import { currentWorkspace } from './workspace.mjs';
 import { HttpError, writeTextAtomic } from './util.mjs';
 import { listZipEntries, readZipEntry } from './zip.mjs';
 import { SKILL_SLUG_RE, SKILL_LIMITS, checkSkill, parseSkillFile, serializeSkill, skillTokens, slugify } from '../src/shared/skills.js';
 
-const DIR = path.join(DATA_DIR, 'skills');
-const TRASH = path.join(DIR, 'corbeille');
-const cache = new Map(); // slug -> { mtimeMs, size, skill }
+const dir = () => path.join(currentWorkspace().root, 'skills');
+const trashDir = () => path.join(dir(), 'corbeille');
+const caches = new Map(); // workspace key -> Map(slug -> { mtimeMs, size, skill })
+const cache = () => { const k = currentWorkspace().key; if (!caches.has(k)) caches.set(k, new Map()); return caches.get(k); };
 
 const fileOf = (slug) => {
   if (!SKILL_SLUG_RE.test(String(slug || ''))) throw new HttpError(400, 'Nom de skill invalide.');
-  return path.join(DIR, `${slug}.md`);
+  return path.join(dir(), `${slug}.md`);
 };
 
 function load(slug) {
   const file = fileOf(slug);
   let st;
-  try { st = fs.statSync(file); } catch { cache.delete(slug); return null; }
+  try { st = fs.statSync(file); } catch { cache().delete(slug); return null; }
   if (!st.isFile()) return null;
-  const c = cache.get(slug);
+  const c = cache().get(slug);
   if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) return c.skill;
   let skill;
   if (st.size > SKILL_LIMITS.file) skill = { slug, title: slug, description: '', body: '', canvases: [], error: 'Fichier trop gros (400 Ko max) : ignoré.' };
@@ -31,7 +32,7 @@ function load(slug) {
     skill = { slug, title: p.title, description: p.description, body: p.body, canvases: p.canvases };
   }
   skill.updatedAt = Math.round(st.mtimeMs);
-  cache.set(slug, { mtimeMs: st.mtimeMs, size: st.size, skill });
+  cache().set(slug, { mtimeMs: st.mtimeMs, size: st.size, skill });
   return skill;
 }
 
@@ -39,7 +40,7 @@ const summary = (s) => ({ slug: s.slug, title: s.title, description: s.descripti
 
 export function listSkills() {
   let names = [];
-  try { names = fs.readdirSync(DIR); } catch { return []; }
+  try { names = fs.readdirSync(dir()); } catch { return []; }
   return names.filter((n) => n.endsWith('.md')).map((n) => n.slice(0, -3)).filter((s) => SKILL_SLUG_RE.test(s))
     .map(load).filter(Boolean).map(summary).sort((a, b) => a.title.localeCompare(b.title, 'fr'));
 }
@@ -53,11 +54,11 @@ function stamp() { return new Date().toISOString().replace(/[:.]/g, '-').slice(0
 function toTrash(slug) { // the previous version is kept, never silently lost
   const file = fileOf(slug);
   if (!fs.existsSync(file)) return;
-  fs.mkdirSync(TRASH, { recursive: true });
-  fs.copyFileSync(file, path.join(TRASH, `${slug}.${stamp()}.md`));
+  fs.mkdirSync(trashDir(), { recursive: true });
+  fs.copyFileSync(file, path.join(trashDir(), `${slug}.${stamp()}.md`));
   try { // keep the 200 most recent copies
-    const old = fs.readdirSync(TRASH).filter((n) => n.endsWith('.md')).map((n) => ({ n, t: fs.statSync(path.join(TRASH, n)).mtimeMs })).sort((a, b) => b.t - a.t).slice(200);
-    for (const o of old) fs.rmSync(path.join(TRASH, o.n), { force: true });
+    const old = fs.readdirSync(trashDir()).filter((n) => n.endsWith('.md')).map((n) => ({ n, t: fs.statSync(path.join(trashDir(), n)).mtimeMs })).sort((a, b) => b.t - a.t).slice(200);
+    for (const o of old) fs.rmSync(path.join(trashDir(), o.n), { force: true });
   } catch { /* best effort */ }
 }
 
@@ -68,7 +69,7 @@ function validate(data) {
 }
 function write(skill) {
   writeTextAtomic(fileOf(skill.slug), serializeSkill(skill));
-  cache.delete(skill.slug);
+  cache().delete(skill.slug);
   return getSkill(skill.slug);
 }
 
@@ -87,7 +88,7 @@ export function updateSkill(slug, body = {}) {
   if (skill.slug !== slug && load(skill.slug)) throw new HttpError(409, `Le skill /${skill.slug} existe déjà : choisis un autre nom.`);
   if (skill.body !== cur.body || skill.description !== cur.description || skill.title !== cur.title) toTrash(slug);
   const out = write(skill);
-  if (skill.slug !== slug) { fs.rmSync(fileOf(slug), { force: true }); cache.delete(slug); } // renamed: new file written first
+  if (skill.slug !== slug) { fs.rmSync(fileOf(slug), { force: true }); cache().delete(slug); } // renamed: new file written first
   return out;
 }
 
@@ -103,7 +104,7 @@ export function deleteSkill(slug) {
   if (!load(slug)) throw new HttpError(404, `Skill introuvable : /${slug}`);
   toTrash(slug);
   fs.rmSync(fileOf(slug), { force: true });
-  cache.delete(slug);
+  cache().delete(slug);
 }
 
 // ZIP archive -> skill drafts (not saved yet: the caller reviews or creates them).
