@@ -85,6 +85,7 @@ export function estimate(model, params = {}) {
   }
   if (model.kind === 'audio') {
     if (p.per === '1000chars') return { amount: null, unit: p.unit || '$', label: `${fmtMoney(p.amount, p.unit || '$')} / 1000 car.`, rate: true };
+    if (p.per === 'minute') return { amount: null, unit: p.unit || '$', label: `${fmtMoney(p.amount, p.unit || '$')} / min`, rate: true };
     if (p.per === 'second') { const sec = Number(params.seconds) || 5; a = p.amount * sec; }
   }
   a = Math.round(a * 1000) / 1000;
@@ -95,7 +96,7 @@ export function priceLabel(m) {
   if (m.provider === 'demo') return 'gratuit';
   if (m.price.per === 'tokens') return 'au token';
   if (m.price.amount == null) return 'prix inconnu';
-  const per = { image: '/image', call: m.kind === 'video' ? '/clip' : m.kind === 'audio' ? '/audio' : '/appel', second: '/s', '1000chars': '/1000 car.' }[m.price.per] || '';
+  const per = { image: '/image', call: m.kind === 'video' ? '/clip' : m.kind === 'audio' ? '/audio' : '/appel', second: '/s', minute: '/min', '1000chars': '/1000 car.' }[m.price.per] || '';
   return `${fmtMoney(m.price.amount, m.price.unit)}${per}`;
 }
 export function specLabel(kind, params = {}) {

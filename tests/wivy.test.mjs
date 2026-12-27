@@ -76,7 +76,7 @@ const CATALOG = { data: { items: [MUSE_MODEL, { id: 'muse-image-2', name: 'Muse 
 
 // ------------------------------------------------------------------ mock Wivy + storage + CDN
 const mock = {
-  calls: [], quoteBodies: [], submitBodies: [], uploads: [], polls: [], submitStatus: 200, quoteMax: '0.480000', quoteId: 'quote_1', quoteExpiresAt: future(), runtime: MUSE_RUNTIME, audioRuntime: ELEVEN_RUNTIME, result: { data: { result: { video_url: 'https://cdn.mock/out.mp4', poster_url: 'https://cdn.mock/poster.jpg' } } },
+  calls: [], quoteBodies: [], submitBodies: [], uploads: [], polls: [], submitStatus: 200, quoteMax: '0.480000', quoteId: 'quote_1', quoteExpiresAt: future(), runtime: MUSE_RUNTIME, audioRuntime: ELEVEN_RUNTIME, pages: null, runtimes: {}, result: { data: { result: { video_url: 'https://cdn.mock/out.mp4', poster_url: 'https://cdn.mock/poster.jpg' } } },
 };
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const mp4Response = () => new Response(MP4, { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': String(MP4.length) } });
@@ -87,9 +87,21 @@ globalThis.fetch = async (url, init = {}) => {
   mock.calls.push({ method, url: u.href, path: u.pathname, headers: init.headers || {}, body: init.body });
   if (u.hostname === 'wivy.mock') {
     assert.equal(init.headers?.Authorization, 'Bearer wiv_mock_key_abcdef1234567890');
-    if (u.pathname === '/api/v1/models' && method === 'GET') return json(200, CATALOG);
-    if (u.pathname === '/api/v1/models/muse-video-2/runtime' && method === 'GET') return json(200, { data: mock.runtime });
-    if (u.pathname === '/api/v1/models/eleven-v4/runtime' && method === 'GET') return json(200, { data: mock.audioRuntime });
+    if (u.pathname === '/api/v1/models' && method === 'GET') {
+      if (!mock.pages) return json(200, CATALOG);
+      const cursor = u.searchParams.get('cursor') || '';
+      const page = mock.pages[cursor];
+      if (!page) throw new Error('Wivy mock: curseur inconnu ' + cursor);
+      return json(200, page);
+    }
+    const rtMatch = /^\/api\/v1\/models\/([^/]+)\/runtime$/.exec(u.pathname);
+    if (rtMatch && method === 'GET') {
+      const id = decodeURIComponent(rtMatch[1]);
+      if (id === 'muse-video-2') return json(200, { data: mock.runtime });
+      if (id === 'eleven-v4') return json(200, { data: mock.audioRuntime });
+      if (mock.runtimes?.[id]) return json(200, { data: mock.runtimes[id] });
+      throw new Error('Wivy mock: runtime inconnu ' + id);
+    }
     if (u.pathname === '/api/v1/balance' && method === 'GET') return json(200, { data: { currency: 'USD', available: '14.000000', held: '0.500000' } });
     if (u.pathname === '/api/v1/quotes' && method === 'POST') {
       const body = JSON.parse(String(init.body)); mock.quoteBodies.push(body);
@@ -139,7 +151,7 @@ function provider() {
   const conf = () => ({ baseUrl: 'https://wivy.mock/api/v1', label: 'Wivy', type: 'wivy', key: { file: '', key: '' } });
   return createWivyProvider(conf, { name: 'api_wivytest1', label: 'Wivy', type: 'wivy' });
 }
-const reset = () => { mock.calls = []; mock.quoteBodies = []; mock.submitBodies = []; mock.uploads = []; mock.polls = []; mock.submitStatus = 200; mock.quoteMax = '0.480000'; mock.quoteId = 'quote_1'; mock.quoteExpiresAt = future(); mock.result = { data: { result: { video_url: 'https://cdn.mock/out.mp4', poster_url: 'https://cdn.mock/poster.jpg' } } }; };
+const reset = () => { mock.calls = []; mock.quoteBodies = []; mock.submitBodies = []; mock.uploads = []; mock.polls = []; mock.submitStatus = 200; mock.quoteMax = '0.480000'; mock.quoteId = 'quote_1'; mock.quoteExpiresAt = future(); mock.pages = null; mock.runtimes = {}; mock.result = { data: { result: { video_url: 'https://cdn.mock/out.mp4', poster_url: 'https://cdn.mock/poster.jpg' } } }; };
 
 test('API key stays in the server environment; settings expose only a masked preview', () => {
   settings.patchSettings({ customProviders: [{ id: 'api_wivytest1', type: 'wivy', label: 'Wivy', enabled: true, baseUrl: 'https://wivy.mock/api/v1' }] });
@@ -431,4 +443,159 @@ test('Wivy audio through jobs: quote required, exact maximum confirmed, job runs
   assert.equal(done.outputs[0].kind, 'audio');
   assert.equal(done.outputs[0].duration, null);
   assert.deepEqual(mock.submitBodies.at(-1).body, { quoteId: 'quote_audio_job', maximum: '0.071500' });
+});
+
+
+// ------------------------------------------------------------------ Google & ByteDance audio
+const GOOGLE_MODEL = {
+  id: 'gemini-3.8-flash-tts', name: 'Gemini 3.8 Flash TTS', provider: 'Google', modality: 'audio', status: 'active',
+  description: 'Gemini 3.8 Flash TTS lets you turn scripts into spoken audio.', publishedModes: ['text-to-speech'],
+  rates: [{ label: 'text to speech · Output', amount: '0.009200', currency: 'USD', unit: 'minute' }],
+};
+const GOOGLE_RUNTIME = {
+  model: 'gemini-3.8-flash-tts', processingAvailable: true, modes: [
+    { mode: 'text-to-speech', schema: { type: 'object', required: [], properties: {
+      turns: { anyOf: [{ type: 'array', items: { type: 'object' } }, { type: 'null' }] },
+      prompt: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'Verbatim text for single-speaker speech.' },
+      voice: { type: 'string', enum: ['Kore', 'Puck', 'Charon'], default: 'Kore' },
+      style_instructions: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+    } } },
+  ],
+};
+const SEED10_MODEL = {
+  id: 'seed-audio-1.0', name: 'Seed Audio 1.0', provider: 'ByteDance', modality: 'audio', status: 'active',
+  description: 'Seed Audio 1.0 lets you generate audio from a description.', publishedModes: ['text-to-audio'],
+  rates: [{ label: 'text to audio', amount: '1.594000', currency: 'USD', unit: 'example run', reference: { assumptions: ['output format: mp3', '600s output audio'] } }],
+};
+const SEED10_RUNTIME = {
+  model: 'seed-audio-1.0', processingAvailable: true, modes: [
+    { mode: 'text-to-audio', schema: { type: 'object', required: ['prompt'], properties: {
+      prompt: { type: 'string', maxLength: 10000 },
+      voice: { anyOf: [{ type: 'string', enum: ['stokie_en', 'vivi_mixed_en_zh_ja_es_id'] }, { type: 'string', 'x-asset-kind': 'voice' }, { type: 'null' }] },
+      image_id: { anyOf: [{ type: 'string', format: 'uuid', 'x-asset-kind': 'image' }, { type: 'null' }] },
+      audio_ids: { type: 'array', maxItems: 3, items: { type: 'string', format: 'uuid', 'x-asset-kind': 'audio' } },
+      speed: { type: 'number', default: 1, minimum: 0.5, maximum: 2 },
+    } } },
+  ],
+};
+const SEED15_MODEL = {
+  id: 'seed-audio-1.5', name: 'Seed Audio 1.5', provider: 'ByteDance', modality: 'audio', status: 'active',
+  description: 'Seed Audio 1.5 lets you generate audio from a description.', publishedModes: ['reference-to-audio', 'separate-audio', 'text-to-audio', 'video-dubbing'],
+  rates: [
+    { label: 'text to audio · base', amount: '0.300000', currency: 'USD', unit: 'output audio minute' },
+    { label: 'reference to audio · with_video', amount: '1.350000', currency: 'USD', unit: 'output audio minute' },
+    { label: 'reference to audio · base', amount: '0.225000', currency: 'USD', unit: 'output audio minute' },
+    { label: 'separate audio · base', amount: '0.108000', currency: 'USD', unit: 'output track minute' },
+    { label: 'video dubbing · base', amount: '0.900000', currency: 'USD', unit: 'output audio minute' },
+  ],
+};
+const SEED15_RUNTIME = {
+  model: 'seed-audio-1.5', processingAvailable: true, modes: [
+    { mode: 'text-to-audio', schema: { type: 'object', required: ['prompt'], properties: { prompt: { type: 'string', maxLength: 10000 }, include: { type: 'array', items: { type: 'string', enum: ['subtitles.srt'] } }, output_format: { type: 'string', enum: ['wav', 'mp3'], default: 'wav' } } } },
+    { mode: 'separate-audio', schema: { type: 'object', required: ['prompt', 'audio_id'], properties: { prompt: { type: 'string' }, audio_id: { type: 'string', format: 'uuid', 'x-asset-kind': 'audio' } } } },
+    { mode: 'reference-to-audio', schema: { type: 'object', required: ['prompt'], properties: {
+      prompt: { type: 'string' },
+      image_id: { type: 'string', format: 'uuid', 'x-asset-kind': 'image' },
+      video_id: { type: 'string', format: 'uuid', 'x-asset-kind': 'video' },
+      audio_references: { type: 'array', maxItems: 6, items: { oneOf: [{ type: 'object', required: ['audio_id'], properties: { audio_id: { type: 'string', format: 'uuid', 'x-asset-kind': 'audio' } } }] } },
+    } } },
+    { mode: 'video-dubbing', schema: { type: 'object', required: ['video_id', 'target_language'], properties: {
+      video_id: { type: 'string', format: 'uuid', 'x-asset-kind': 'video' },
+      target_language: { type: 'string', enum: ['fr', 'en', 'es', 'pt-BR'] },
+    } } },
+  ],
+};
+
+test('Wivy catalogue pagination: Google Gemini TTS and ByteDance Seed Audio modes are exposed', async () => {
+  reset();
+  mock.pages = {
+    '': { data: { items: [ELEVEN_MODEL, GOOGLE_MODEL], nextCursor: 'page2' } },
+    page2: { data: { items: [SEED10_MODEL, SEED15_MODEL], nextCursor: null } },
+  };
+  mock.runtimes = { 'gemini-3.8-flash-tts': GOOGLE_RUNTIME, 'seed-audio-1.0': SEED10_RUNTIME, 'seed-audio-1.5': SEED15_RUNTIME };
+  const p = provider();
+  const c = await p.catalog();
+  assert.equal(c.ok, true, c.error);
+  assert.ok(mock.calls.some((x) => x.path === '/api/v1/models' && x.url.includes('cursor=page2')), 'la deuxième page doit être lue');
+  const ids = c.models.map((m) => m.id);
+  assert.ok(ids.includes('api_wivytest1:gemini-3.8-flash-tts@text-to-speech'));
+  assert.ok(ids.includes('api_wivytest1:seed-audio-1.0@text-to-audio'));
+  for (const mode of ['text-to-audio', 'separate-audio', 'reference-to-audio', 'video-dubbing']) assert.ok(ids.includes(`api_wivytest1:seed-audio-1.5@${mode}`), mode);
+
+  const google = c.models.find((m) => m.model === 'gemini-3.8-flash-tts');
+  assert.equal(google.label, 'Gemini 3.8 Flash TTS · Synthèse vocale');
+  assert.deepEqual(google.price, { amount: 0.0092, per: 'minute', unit: '$' });
+  assert.deepEqual(google.caps.voices, ['Kore', 'Puck', 'Charon']);
+  assert.equal(google.caps.defaultVoice, 'Kore');
+  assert.equal(google.caps.engine, 'google');
+  assert.equal(google.caps.requiresPrompt, true);
+
+  const seed10 = c.models.find((m) => m.model === 'seed-audio-1.0');
+  assert.equal(seed10.label, 'Seed Audio 1.0 · Audio depuis description');
+  assert.deepEqual(seed10.price, { amount: 0.002657, per: 'second', unit: '$' });
+  assert.deepEqual(seed10.caps.voices, ['stokie_en', 'vivi_mixed_en_zh_ja_es_id']);
+  assert.deepEqual(seed10.caps.refs.audio, { max: 3 });
+  assert.deepEqual(seed10.caps.refs.image, { max: 1, mode: 'reference', minImages: 0 });
+  assert.equal(seed10.caps.engine, 'bytedance');
+
+  const seed15 = (mode) => c.models.find((m) => m.model === 'seed-audio-1.5' && m.caps.wivy.mode === mode);
+  assert.deepEqual(seed15('text-to-audio').price, { amount: 0.3, per: 'minute', unit: '$' });
+  assert.equal(seed15('text-to-audio').caps.requiresPrompt, true);
+  assert.deepEqual(seed15('separate-audio').price, { amount: 0.108, per: 'minute', unit: '$' });
+  assert.deepEqual(seed15('separate-audio').caps.refs.audio, { max: 1, min: 1 });
+  assert.deepEqual(seed15('video-dubbing').price, { amount: 0.9, per: 'minute', unit: '$' });
+  assert.equal(seed15('video-dubbing').caps.requiresPrompt, false);
+  assert.deepEqual(seed15('video-dubbing').caps.refs.video, { max: 1, min: 1 });
+  assert.deepEqual(seed15('video-dubbing').caps.targetLanguages, ['fr', 'en', 'es', 'pt-BR']);
+  assert.equal(seed15('video-dubbing').caps.defaultTargetLang, 'fr');
+  const ref = seed15('reference-to-audio');
+  assert.deepEqual(ref.price, { amount: 0.225, per: 'minute', unit: '$' });
+  assert.equal(ref.caps.refs.image.max, 1); assert.equal(ref.caps.refs.video.max, 1); assert.equal(ref.caps.refs.audio.max, 6);
+  assert.deepEqual(ref.caps.refs.anyOf, [['image', 'video', 'audio']]);
+  const chkEmpty = shared.checkRefs({ caps: ref.caps, label: 'Seed Audio 1.5', items: [], strictDurations: true });
+  assert.ok(chkEmpty.errors.some((e) => /exige au moins une référence/.test(e)), JSON.stringify(chkEmpty.errors));
+});
+
+test('Google TTS and ByteDance Seed Audio quotes map their real schema fields', async () => {
+  reset();
+  mock.pages = {
+    '': { data: { items: [GOOGLE_MODEL], nextCursor: 'page2' } },
+    page2: { data: { items: [SEED15_MODEL], nextCursor: null } },
+  };
+  mock.runtimes = { 'gemini-3.8-flash-tts': GOOGLE_RUNTIME, 'seed-audio-1.5': SEED15_RUNTIME };
+  const p = provider();
+  const c = await p.catalog();
+  mock.calls = []; mock.quoteBodies = []; mock.uploads = [];
+  mock.quoteMax = '0.012000'; mock.quoteId = 'quote_google_1';
+  const google = c.models.find((m) => m.model === 'gemini-3.8-flash-tts');
+  const qg = await p.quotePlan({ model: google, prompt: 'Bonjour le monde', params: { voice: 'Puck' }, items: [], finalPrompt: 'Bonjour le monde' });
+  assert.equal(qg.kind, 'audio');
+  assert.equal(qg.voice, 'Puck');
+  assert.deepEqual(mock.quoteBodies[0], { model: 'gemini-3.8-flash-tts', mode: 'text-to-speech', input: { prompt: 'Bonjour le monde', voice: 'Puck' } });
+
+  // ByteDance separate-audio: audio reference uploaded through signed storage and mapped to audio_id.
+  const asset = store.addAsset(Buffer.concat([Buffer.from('ID3'), Buffer.alloc(64)]), { name: 'voix.mp3' });
+  const separate = c.models.find((m) => m.id === 'api_wivytest1:seed-audio-1.5@separate-audio');
+  mock.uploads = []; mock.quoteBodies = [];
+  await p.quotePlan({ model: separate, prompt: 'Sépare la voix et la musique', params: {}, items: [{ assetId: asset.id, kind: 'audio', role: 'auto', name: 'voix.mp3' }], finalPrompt: 'Sépare la voix et la musique' });
+  assert.equal(mock.uploads.length, 1);
+  assert.equal(mock.uploads[0].alloc.kind, 'audio');
+  const upId = mock.uploads[0].alloc.id;
+  assert.deepEqual(mock.quoteBodies[0], { model: 'seed-audio-1.5', mode: 'separate-audio', input: { prompt: 'Sépare la voix et la musique', audio_id: upId } });
+
+  // ByteDance reference-to-audio: audio_references is a list of objects { audio_id }.
+  const ref = c.models.find((m) => m.id === 'api_wivytest1:seed-audio-1.5@reference-to-audio');
+  mock.uploads = []; mock.quoteBodies = [];
+  await p.quotePlan({ model: ref, prompt: 'Une voix douce et une musique légère', params: {}, items: [{ assetId: asset.id, kind: 'audio', role: 'auto', name: 'voix.mp3' }], finalPrompt: 'Une voix douce et une musique légère' });
+  const up2 = mock.uploads[0].alloc.id;
+  assert.deepEqual(mock.quoteBodies[0], { model: 'seed-audio-1.5', mode: 'reference-to-audio', input: { prompt: 'Une voix douce et une musique légère', audio_references: [{ audio_id: up2 }] } });
+});
+
+test('audio prices per minute display correctly', async () => {
+  const util = await import('../src/util.js');
+  const google = { kind: 'audio', provider: 'api_wivytest1', price: { amount: 0.0092, per: 'minute', unit: '$' } };
+  assert.equal(util.priceLabel(google), '0,009 $/min');
+  const est = util.estimate(google, {});
+  assert.match(est.label, /0,009 \$ \/ min/);
+  assert.equal(est.rate, true);
 });

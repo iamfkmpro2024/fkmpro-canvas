@@ -45,7 +45,7 @@ before(async () => {
   for (let i = 0; i < 80; i++) { try { const r = await fetch(`${BASE}/api/session`); if (r.ok) { token = (await r.json()).token; break; } } catch {} await new Promise((r) => setTimeout(r, 250)); }
   assert.ok(token, 'server did not start');
 });
-after(() => { proc?.kill(); fs.rmSync(DATA, { recursive: true, force: true }); });
+after(async () => { if (proc && proc.exitCode === null) { proc.kill(); await new Promise((r) => proc.once('exit', r)); } fs.rmSync(DATA, { recursive: true, force: true }); });
 
 test('security: wrong host and missing token are refused', async () => {
   const status = await new Promise((resolve, reject) => { const q = http.request({ host: '127.0.0.1', port: PORT, path: '/api/session', headers: { Host: 'evil.example' } }, (r) => { r.resume(); resolve(r.statusCode); }); q.on('error', reject); q.end(); });
@@ -321,4 +321,30 @@ test('skills over HTTP: token required, CRUD, pin to a canvas, names that could 
   assert.equal((await api('PATCH', '/api/skills/essai', { title: 'Essai 2' })).body.title, 'Essai 2');
   assert.equal((await api('DELETE', '/api/skills/essai')).status, 200);
   assert.equal((await api('GET', '/api/skills/essai')).status, 404);
+});
+
+test('security: session token is regenerated on startup and not persisted to disk', async () => {
+  assert.equal(fs.existsSync(path.join(DATA, '.session-token')), false);
+  const altData = fs.mkdtempSync(path.join(os.tmpdir(), 'fkm-canvas-tok-'));
+  const stale = 'a'.repeat(48);
+  fs.writeFileSync(path.join(altData, '.session-token'), stale);
+  const altPort = PORT + 2;
+  const altBase = `http://127.0.0.1:${altPort}`;
+  const child = spawn(process.execPath, ['server.mjs', '--port', String(altPort), '--no-open'], { cwd: APP, env: { ...ENV, FKM_DATA: altData }, stdio: 'ignore' });
+  try {
+    let newToken = null;
+    for (let i = 0; i < 80; i++) {
+      try { const r = await fetch(`${altBase}/api/session`); if (r.ok) { newToken = (await r.json()).token; break; } } catch {}
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.ok(newToken, 'second server did not start');
+    assert.notEqual(newToken, stale);
+    assert.notEqual(newToken, token);
+    const oldRes = await fetch(`${altBase}/api/canvases`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-FKM-Token': stale }, body: '{}' });
+    assert.equal(oldRes.status, 403);
+  } finally {
+    child.kill();
+    await new Promise((r) => child.once('exit', r));
+    fs.rmSync(altData, { recursive: true, force: true });
+  }
 });

@@ -1,0 +1,14 @@
+node_modules
+dist
+data
+.git
+.github
+tests
+*.log
+*.tmp
+.env
+.env.*
+.DS_Store
+Thumbs.db
+backup
+backups

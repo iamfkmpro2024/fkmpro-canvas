@@ -206,8 +206,10 @@ test('agent exposes the open_previz client tool and the editor wires it to the s
   assert.deepEqual(t.parameters.required, ['spec']);
   assert.ok(agent.toolSchemas().some((s) => s.function.name === 'open_previz'));
   const editor = fs.readFileSync(new URL('../src/canvas/Editor.jsx', import.meta.url), 'utf8');
-  assert.ok(editor.includes('open_previz: (a) =>'));
-  assert.ok(editor.includes("setPreviz({ key: uid('pv'), spec: sp })"));
+  const tools = fs.readFileSync(new URL('../src/canvas/useCanvasAgentTools.js', import.meta.url), 'utf8');
+  assert.ok(tools.includes('open_previz: (a) =>'));
+  assert.ok(tools.includes("setPreviz({ key: uid('pv'), spec: sp })"));
+  assert.ok(editor.includes('useCanvasAgentTools'));
   assert.ok(editor.includes('Previz3D'));
   const shared = await import('../src/shared/skills.js');
   const tpl = shared.SKILL_TEMPLATES.find((s) => s.slug === '3d-previz');

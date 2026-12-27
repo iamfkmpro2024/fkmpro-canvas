@@ -103,11 +103,16 @@ export default function Composer({ node, inputs, catalog, settings, actions, sto
       : audio ? (audioKind === 'tts' ? 'Écris le texte à lire : script, dialogue, narration…'
         : audioKind === 'music' ? 'Décris la musique : style, instruments, ambiance, tempo, paroles éventuelles…'
           : audioKind === 'sfx' ? 'Décris le son ou l’effet sonore à créer (ex. pluie sur un toit en tôle)…'
-            : 'Décris ce que tu veux générer…')
+            : audioKind === 'audio-gen' ? 'Décris les voix, la musique, les sons et les répliques à générer…'
+              : audioKind === 'separation' ? 'Décris les pistes à séparer (ex. voix, musique, bruitages)…'
+                : 'Décris ce que tu veux générer…')
         : 'Décris l’image à créer… Tape @ pour citer une référence (@Image1).';
+  const audioRefsCaps = model?.caps?.refs || {};
   const audioHint = audioKind === 'voice-changer' ? 'Relie un audio puis choisis la voix : l’audio sera transformé.'
     : audioKind === 'isolation' ? 'Relie un audio ou une vidéo : la voix sera isolée du fond sonore.'
-      : audioKind === 'dubbing' ? 'Relie un audio ou une vidéo puis choisis la langue cible : la voix sera doublée.'
+      : audioKind === 'dubbing' ? (audioRefsCaps.video?.min && !audioRefsCaps.audio?.max
+        ? 'Relie une vidéo puis choisis la langue cible : la voix sera doublée.'
+        : 'Relie un audio ou une vidéo puis choisis la langue cible : la voix sera doublée.')
         : 'Relie une référence audio ou vidéo pour lancer cette opération.';
   const onText = (e) => { if (armed.current) { armed.current = false; actions.record(); } actions.patch({ prompt: e.target.value }); };
   const onKeys = (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (!e.repeat && !busy) actions.generate(); } if (e.key === 'Escape') e.currentTarget.blur(); };

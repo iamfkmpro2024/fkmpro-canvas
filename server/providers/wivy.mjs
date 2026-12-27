@@ -34,6 +34,10 @@ const MODE_LABELS = {
   'voice-changer': 'Changement de voix',
   'audio-isolation': 'Isolation vocale',
   dubbing: 'Doublage',
+  'video-dubbing': 'Doublage vidéo',
+  'text-to-audio': 'Audio depuis description',
+  'reference-to-audio': 'Audio avec références',
+  'separate-audio': 'Séparation de pistes',
 };
 const prettyMode = (m) => MODE_LABELS[m] || String(m || '').split(/[-_]/).filter(Boolean).map((w, i) => (i ? w : w.charAt(0).toUpperCase() + w.slice(1))).join(' ');
 const fmtUsd = (n) => `${Number(n).toFixed(Number(n) < 0.1 ? 3 : 2).replace(/\.?0+$/, '').replace('.', ',')} $`;
@@ -323,20 +327,38 @@ function priceForAudio(item, modeName) {
   let matches = rates.filter((r) => { const l = String(r.label || '').toLowerCase(); return l === key || l.startsWith(`${key} `) || l.startsWith(`${key} ·`); });
   if (!matches.length) matches = rates.filter((r) => String(r.label || '').toLowerCase().includes(key));
   if (!matches.length) return null;
-  const r = matches[0]; const amt = Number(r.amount); if (!Number.isFinite(amt) || amt < 0) return null;
+  // Modes with several tariffs (e.g. with/without video) show the base estimate; the quote gives the exact maximum.
+  const r = matches.find((x) => /·\s*base\b/i.test(String(x.label || ''))) || matches[0];
+  const amt = Number(r.amount); if (!Number.isFinite(amt) || amt < 0) return null;
+  const unit = String(r.unit || '').toLowerCase();
+  if (unit.includes('minute')) return { amount: round6(amt), per: 'minute', unit: '$' };
   const assumptions = (r.reference?.assumptions || []).map(String).join(' ');
   if (/Text:\s*[\d,]+\s*characters?/i.test(assumptions)) return { amount: round6(amt), per: '1000chars', unit: '$' };
   const secM = assumptions.match(/(\d+(?:\.\d+)?)\s*s\b/i);
   if (secM) { const sec = Number(secM[1]); if (sec > 0) return { amount: round6(amt / sec), per: 'second', unit: '$' }; }
+  if (unit.includes('second')) return { amount: round6(amt), per: 'second', unit: '$' };
   return { amount: round6(amt), per: 'call', unit: '$' };
 }
 
 const AUDIO_LANGS = ['fr', 'en', 'es', 'de', 'it', 'pt', 'nl', 'ru', 'ar', 'zh', 'ja', 'ko', 'hi', 'tr', 'pl', 'sv', 'id', 'vi', 'th', 'uk'];
-const AUDIO_KINDS = { 'text-to-speech': 'tts', 'text-to-music': 'music', 'text-to-sound': 'sfx', 'voice-changer': 'voice-changer', 'audio-isolation': 'isolation', dubbing: 'dubbing' };
+const AUDIO_KINDS = {
+  'text-to-speech': 'tts',
+  'text-to-music': 'music',
+  'text-to-sound': 'sfx',
+  'voice-changer': 'voice-changer',
+  'audio-isolation': 'isolation',
+  dubbing: 'dubbing',
+  'video-dubbing': 'dubbing',
+  'text-to-audio': 'audio-gen',
+  'reference-to-audio': 'audio-gen',
+  'separate-audio': 'separation',
+};
+const AUDIO_PROMPT_MODES = new Set(['text-to-speech', 'text-to-music', 'text-to-sound', 'text-to-audio', 'reference-to-audio', 'separate-audio']);
 
 // Parse a published audio mode + its input schema into app caps and Wivy input mapping.
-// Supported modes: text-to-speech, text-to-music, text-to-sound, voice-changer, audio-isolation, dubbing.
-// Modes with complex required structures we do not map (text-to-dialogue) are left out rather than sent blindly.
+// Supported: TTS, music, sound effects, voice changer, audio isolation, dubbing (audio/video),
+// generic audio generation (Seed Audio 1.0/1.5), reference audio and audio separation.
+// Modes whose required structure we cannot map (text-to-dialogue, speech-to-text, MiniMax lyrics) are skipped.
 export function parseWivyAudioMode(item, modeObj) {
   if (!item?.id || !modeObj?.mode) return null;
   const schema = modeObj.schema && typeof modeObj.schema === 'object' ? modeObj.schema : null;
@@ -347,7 +369,7 @@ export function parseWivyAudioMode(item, modeObj) {
   const names = Object.keys(props);
   const isString = (p) => typeVariants(p).some((v) => v && v.type === 'string');
   const promptKey = ['text', 'prompt'].find((n) => props[n] && isString(props[n]) && !enumOf(props[n])) || null;
-  const promptRequired = promptKey ? (required.has(promptKey) || ['text-to-speech', 'text-to-music', 'text-to-sound'].includes(modeName)) : false;
+  const promptRequired = promptKey ? (required.has(promptKey) || AUDIO_PROMPT_MODES.has(modeName)) : false;
   if (!promptKey && promptRequired) return null;
 
   let voices = null; let defaultVoice = null; let voiceKey = null;
@@ -364,47 +386,102 @@ export function parseWivyAudioMode(item, modeObj) {
     durationKey = 'music_length_ms'; durationUnit = 'ms'; duration = { min: 3, max: 600, step: 1, def: 30 };
   } else if (props.duration_seconds) {
     durationKey = 'duration_seconds'; durationUnit = 's'; duration = { min: 0.5, max: 22, step: 0.5, def: 5 };
+  } else if (props.duration) {
+    const r = numericRange(props.duration);
+    if (r.min != null && r.max != null && r.max >= 1) {
+      durationKey = 'duration'; durationUnit = 's';
+      const min = Math.max(1, Math.round(r.min)); const max = Math.round(r.max);
+      const def = Number(props.duration.default);
+      duration = { min, max, step: 1, def: Number.isFinite(def) && def >= min && def <= max ? Math.round(def) : Math.min(max, Math.max(min, 5)) };
+    }
   }
   const instrumentalKey = props.force_instrumental ? 'force_instrumental' : null;
   const loopKey = props.loop ? 'loop' : null;
   let targetLangKey = null; let targetLanguages = null; let defaultTargetLang = null;
-  if (props.target_lang) { targetLangKey = 'target_lang'; targetLanguages = [...AUDIO_LANGS]; defaultTargetLang = 'fr'; }
-  const singleSlot = (name) => { const sl = assetSlot(props[name]); return sl && sl.type === 'single' ? sl : null; };
-  const audioSlot = singleSlot('audio_id'); const videoSlot = singleSlot('video_id');
-  const audioSingleKey = audioSlot?.kind === 'audio' ? 'audio_id' : null;
-  const videoSingleKey = videoSlot?.kind === 'video' ? 'video_id' : null;
+  const targetLangProp = ['target_lang', 'target_language'].find((n) => props[n] && isString(props[n]));
+  if (targetLangProp) {
+    targetLangKey = targetLangProp;
+    const en = enumOf(props[targetLangProp])?.map(String).filter(Boolean) || [];
+    targetLanguages = en.length ? [...new Set(en)] : [...AUDIO_LANGS];
+    const def = String(props[targetLangProp].default ?? '');
+    defaultTargetLang = targetLanguages.includes(def) ? def : (targetLanguages.includes('fr') ? 'fr' : targetLanguages[0]);
+  }
 
-  const handled = new Set([promptKey, voiceKey, durationKey, instrumentalKey, loopKey, targetLangKey, audioSingleKey, videoSingleKey].filter(Boolean));
+  // Asset fields: generic single/array slots (audio_id, audio_ids, video_id, image_id, audio_references…).
+  const slots = { image: { singles: [], arrays: [] }, video: { singles: [], arrays: [] }, audio: { singles: [], arrays: [] } };
+  for (const name of names) {
+    if ([promptKey, voiceKey, durationKey, instrumentalKey, loopKey, targetLangKey].includes(name)) continue;
+    const prop = props[name];
+    const slot = assetSlot(prop);
+    if (slot && ['image', 'video', 'audio'].includes(slot.kind)) {
+      slots[slot.kind][slot.type === 'array' ? 'arrays' : 'singles'].push({ key: name, required: required.has(name), ...slot });
+      continue;
+    }
+    // ByteDance audio_references: array of objects ({ audio_id } | preset | voice) — uploaded audio refs map to { audio_id }.
+    if (name === 'audio_references' && prop?.type === 'array') {
+      slots.audio.arrays.push({ key: name, required: required.has(name), type: 'array', kind: 'audio', max: Number(prop.maxItems ?? 0) || null, min: Number(prop.minItems ?? 0) || 0, desc: String(prop.description || ''), wrap: 'audio_id' });
+    }
+  }
+  if (slots.image.singles.length > 1 || slots.image.arrays.length) return null;
+  if (slots.video.singles.length > 1 || slots.video.arrays.length) return null;
+  if (slots.audio.singles.length > 1 || slots.audio.arrays.length > 1 || (slots.audio.singles.length && slots.audio.arrays.length)) return null;
+  const imageEntry = slots.image.singles[0] || null;
+  const videoEntry = slots.video.singles[0] || null;
+  const audioSingleEntry = slots.audio.singles[0] || null;
+  const audioArrayEntry = slots.audio.arrays[0] || null;
+  const imageRefKey = imageEntry?.key || null;
+  const videoSingleKey = videoEntry?.key || null;
+  const audioSingleKey = audioSingleEntry?.key || null;
+  const audioArrayKey = audioArrayEntry?.key || null;
+  const audioArrayWrap = audioArrayEntry?.wrap || null;
+
+  const handled = new Set([promptKey, voiceKey, durationKey, instrumentalKey, loopKey, targetLangKey, imageRefKey, videoSingleKey, audioSingleKey, audioArrayKey].filter(Boolean));
   for (const name of required) if (!handled.has(name)) return null;
-  if (['text-to-speech', 'text-to-music', 'text-to-sound'].includes(modeName) && !promptKey) return null;
-  if (modeName === 'voice-changer' && !audioSingleKey) return null;
-  if (modeName === 'audio-isolation' && !audioSingleKey && !videoSingleKey) return null;
-  if (modeName === 'dubbing' && (!targetLangKey || (!audioSingleKey && !videoSingleKey))) return null;
+  const hasAudioRef = !!(audioSingleKey || audioArrayKey);
+  const hasVideoRef = !!videoSingleKey;
+  if (AUDIO_PROMPT_MODES.has(modeName) && !promptKey) return null;
+  if (audioKind === 'voice-changer' && !hasAudioRef) return null;
+  if (audioKind === 'isolation' && !(hasAudioRef || hasVideoRef)) return null;
+  if (audioKind === 'dubbing' && (!targetLangKey || !(hasAudioRef || hasVideoRef))) return null;
+  if (audioKind === 'separation' && !hasAudioRef) return null;
 
-  const anyOf = audioSingleKey && videoSingleKey ? [['audio', 'video']] : null;
-  const audioRefs = audioSingleKey ? { max: 1, ...(required.has(audioSingleKey) ? { min: 1 } : {}) } : { max: 0 };
-  const videoRefs = videoSingleKey ? { max: 1, ...(required.has(videoSingleKey) ? { min: 1 } : {}) } : { max: 0 };
-  const total = audioRefs.max + videoRefs.max;
-  const refs = { image: { max: 0 }, video: videoRefs, audio: audioRefs, ...(total ? { total } : {}), firstFrame: 'none', lastFrame: 'none', transport: 'wivy-upload', noDuplicates: true, ...(anyOf ? { anyOf } : {}) };
+  const anyOfKinds = modeName === 'reference-to-audio' ? [['image', 'video', 'audio']] : (audioSingleKey && videoSingleKey ? [['audio', 'video']] : null);
+  const anyOf = anyOfKinds;
+  const imageRefs = imageRefKey ? { max: 1, mode: 'reference', minImages: imageEntry.required ? 1 : 0 } : { max: 0 };
+  if (!imageRefs.max) delete imageRefs.mode;
+  const videoRefs = videoSingleKey ? { max: 1, ...(videoEntry.required ? { min: 1 } : {}) } : { max: 0 };
+  const audioRefs = { max: 0 };
+  if (audioSingleEntry) Object.assign(audioRefs, { max: 1, ...(audioSingleEntry.required ? { min: 1 } : {}) });
+  else if (audioArrayEntry) Object.assign(audioRefs, { max: audioArrayEntry.max || 6, ...(audioArrayEntry.required ? { min: audioArrayEntry.min || 1 } : {}) });
+  const total = imageRefs.max + videoRefs.max + audioRefs.max;
+  const refs = { image: imageRefs, video: videoRefs, audio: audioRefs, ...(total ? { total } : {}), firstFrame: 'none', lastFrame: 'none', transport: 'wivy-upload', noDuplicates: true, ...(anyOf ? { anyOf } : {}) };
   const requiredAssetKeys = [];
-  if (audioSingleKey && required.has(audioSingleKey)) requiredAssetKeys.push(audioSingleKey);
-  if (videoSingleKey && required.has(videoSingleKey)) requiredAssetKeys.push(videoSingleKey);
-  const anyOfRefs = anyOf ? [{ keys: ['audioSingleKey', 'videoSingleKey'], label: 'un audio ou une vidéo de référence' }] : null;
+  for (const e of [imageEntry, videoEntry, audioSingleEntry, audioArrayEntry]) if (e?.required) requiredAssetKeys.push(e.key);
+  const anyOfRefs = audioSingleKey && videoSingleKey ? [{ keys: [audioSingleKey, videoSingleKey], label: 'un audio ou une vidéo de référence' }] : null;
 
   const price = priceForAudio(item, modeName);
   const promptProp = promptKey ? props[promptKey] : null;
   const promptMax = Number(promptProp?.maxLength) || null;
   const modeLabel = prettyMode(modeName);
-  const priceText = price ? (price.per === '1000chars' ? `${fmtUsd(price.amount)} / 1000 caractères (estimé)` : price.per === 'second' ? `${fmtUsd(price.amount)}/s (estimé)` : `${fmtUsd(price.amount)} (estimé)`) : 'prix au devis';
-  const refText = anyOf ? 'un audio ou une vidéo de référence requis' : audioRefs.max ? 'un audio de référence requis' : videoRefs.max ? 'une vidéo de référence requise' : '';
+  const priceText = price ? (price.per === '1000chars' ? `${fmtUsd(price.amount)} / 1000 caractères (estimé)` : price.per === 'minute' ? `${fmtUsd(price.amount)}/min (estimé)` : price.per === 'second' ? `${fmtUsd(price.amount)}/s (estimé)` : `${fmtUsd(price.amount)} (estimé)`) : 'prix au devis';
+  const refBits = [];
+  if (imageRefs.max) refBits.push(`${imageRefs.max} image${imageRefs.max > 1 ? 's' : ''}`);
+  if (videoRefs.max) refBits.push(`${videoRefs.max} vidéo${videoRefs.max > 1 ? 's' : ''}`);
+  if (audioRefs.max) refBits.push(`${audioRefs.max} audio${audioRefs.max > 1 ? 's' : ''}`);
+  const refText = anyOf ? (anyOf.flat().length > 2 ? 'une image, un audio ou une vidéo de référence requis' : 'un audio ou une vidéo de référence requis')
+    : audioRefs.min ? 'un audio de référence requis'
+      : videoRefs.min ? 'une vidéo de référence requise'
+        : imageRefs.minImages ? 'une image de référence requise'
+          : refBits.length ? `réf. ${refBits.join(' / ')}` : '';
   const description = [
     String(item.description || '').trim(),
     `Mode Wivy « ${modeLabel} »${voices ? `, ${voices.length} voix` : ''}${duration ? `, durée ${duration.min}–${duration.max} s` : ''}${refText ? `, ${refText}` : ''}.`,
     `${priceText} — devis exact demandé et confirmé avant tout envoi.`,
   ].filter(Boolean).join(' ').replace(/\s+/g, ' ').slice(0, 700);
 
+  const engine = String(item.provider || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'audio';
   const caps = {
-    family: 'wivy', engine: 'eleven', audioKind,
+    family: 'wivy', engine, audioKind,
     refs, requiresPrompt: promptRequired,
     ...(voices ? { voices, defaultVoice } : {}),
     ...(duration ? { seconds: duration } : {}),
@@ -412,7 +489,7 @@ export function parseWivyAudioMode(item, modeObj) {
     ...(loopKey ? { loop: true } : {}),
     ...(targetLanguages ? { targetLanguages, defaultTargetLang } : {}),
     ...(promptMax ? { promptMax } : {}),
-    billing: { per: price?.per === 'second' ? 'second' : price?.per === '1000chars' ? '1000chars' : 'call' },
+    billing: { per: price?.per === 'second' ? 'second' : price?.per === '1000chars' ? '1000chars' : price?.per === 'minute' ? 'minute' : 'call' },
   };
   return {
     kind: 'audio', modelId: item.id, mode: modeName, label: `${item.name || item.id} · ${modeLabel}`, description, price, caps,
@@ -421,9 +498,11 @@ export function parseWivyAudioMode(item, modeObj) {
     durationKey, durationUnit, duration,
     instrumentalKey, loopKey,
     targetLangKey, targetLanguages, defaultTargetLang,
-    audioSingleKey, audioSingleRequired: !!(audioSingleKey && required.has(audioSingleKey)),
-    videoSingleKey, videoSingleRequired: !!(videoSingleKey && required.has(videoSingleKey)),
-    requiredAssetKeys, anyOfRefs,
+    imageRefKey, imageRefRequired: !!imageEntry?.required,
+    audioSingleKey, audioSingleRequired: !!(audioSingleEntry?.required),
+    audioArrayKey, audioArrayWrap, audioArrayRequired: !!audioArrayEntry?.required,
+    videoSingleKey, videoSingleRequired: !!(videoEntry?.required),
+    requiredAssetKeys, anyOfRefs, anyOfKinds,
   };
 }
 
@@ -492,11 +571,24 @@ export function createWivyProvider(getConf, { name = 'wivy', label = 'Wivy', typ
   }
   async function fetchManifest(force = false) {
     if (!force && manifestCache.items.length && Date.now() - manifestCache.at < 10 * 60e3) return manifestCache.items;
-    const { res, text } = await request('GET', '/models', { timeoutMs: 25000 });
-    if (!res.ok) throw failure(res.status, text, 'catalogue');
-    const j = parseJson(text);
-    const items = Array.isArray(j?.data?.items) ? j.data.items : Array.isArray(j?.data) ? j.data : [];
-    if (!Array.isArray(items)) throw new ProviderError(`${label} : catalogue Wivy illisible.`);
+    // The catalogue is paginated (48 models per page): follow nextCursor to see every provider's models.
+    const items = []; const seenIds = new Set(); const seenCursors = new Set();
+    let cursor = null;
+    for (let page = 0; page < 30; page++) {
+      const path = cursor ? `/models?cursor=${encodeURIComponent(cursor)}` : '/models';
+      const { res, text } = await request('GET', path, { timeoutMs: 25000 });
+      if (!res.ok) throw failure(res.status, text, 'catalogue');
+      const j = parseJson(text); const d = j?.data;
+      const pageItems = Array.isArray(d?.items) ? d.items : Array.isArray(d) ? d : null;
+      if (!Array.isArray(pageItems)) throw new ProviderError(`${label} : catalogue Wivy illisible.`);
+      for (const it of pageItems) {
+        if (!it || !it.id) continue;
+        if (!seenIds.has(it.id)) { seenIds.add(it.id); items.push(it); }
+      }
+      const next = typeof d?.nextCursor === 'string' && d.nextCursor ? d.nextCursor : null;
+      if (!next || seenCursors.has(next)) break;
+      seenCursors.add(next); cursor = next;
+    }
     manifestCache.items = items; manifestCache.at = Date.now();
     return items;
   }
@@ -656,6 +748,12 @@ export function createWivyProvider(getConf, { name = 'wivy', label = 'Wivy', typ
     }
     const by = { image: [], video: [], audio: [] };
     for (const it of refs || []) if (by[it.kind] && it.uploadId) by[it.kind].push(it);
+    for (const group of mi.anyOfKinds || []) {
+      if (!group.some((k) => (by[k] || []).length)) {
+        const names = group.map((k) => (k === 'image' ? 'une image' : k === 'video' ? 'une vidéo' : k === 'audio' ? 'un audio' : k));
+        throw new ProviderError(`${label} : le mode « ${mi.mode} » exige ${names.join(' ou ')} de référence.`);
+      }
+    }
     const used = new Set();
     if (mi.imageStartKey) {
       const im = by.image.find((i) => i.role === 'first_frame') || by.image.find((i) => !used.has(i)) || by.image[0];
@@ -669,12 +767,13 @@ export function createWivyProvider(getConf, { name = 'wivy', label = 'Wivy', typ
       const im = by.image.find((i) => i.role === 'last_frame' && !used.has(i)) || by.image.find((i) => !used.has(i));
       if (im) { input[mi.lastImageKey] = im.uploadId; used.add(im); }
     }
+    if (mi.imageRefKey && by.image[0]) input[mi.imageRefKey] = by.image[0].uploadId;
     const remainingImg = by.image.filter((i) => !used.has(i));
     if (mi.imageArrayKey && (remainingImg.length || mi.imageArrayRequired)) input[mi.imageArrayKey] = remainingImg.map((i) => i.uploadId);
     if (mi.videoSingleKey && by.video[0]) input[mi.videoSingleKey] = by.video[0].uploadId;
     if (mi.videoArrayKey && by.video.length) input[mi.videoArrayKey] = by.video.map((i) => i.uploadId);
     if (mi.audioSingleKey && by.audio[0]) input[mi.audioSingleKey] = by.audio[0].uploadId;
-    if (mi.audioArrayKey && by.audio.length) input[mi.audioArrayKey] = by.audio.map((i) => i.uploadId);
+    if (mi.audioArrayKey && by.audio.length) input[mi.audioArrayKey] = mi.audioArrayWrap === 'audio_id' ? by.audio.map((i) => ({ audio_id: i.uploadId })) : by.audio.map((i) => i.uploadId);
     for (const field of mi.requiredAssetKeys || []) {
       const v = input[field];
       if (v == null || (Array.isArray(v) && !v.length)) throw new ProviderError(`${label} : le mode « ${mi.mode} » exige une référence pour ${field}.`);

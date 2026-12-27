@@ -220,7 +220,12 @@ export default function CreatePage() {
               : kind === 'audio' ? (model?.caps?.audioKind === 'tts' ? 'Écris le texte à lire : script, dialogue, narration…'
                 : model?.caps?.audioKind === 'music' ? 'Décris la musique : style, instruments, ambiance, tempo…'
                   : model?.caps?.audioKind === 'sfx' ? 'Décris le son ou l’effet sonore à créer…'
-                    : 'Relie un audio ou une vidéo et choisis les réglages ci-dessous.')
+                    : model?.caps?.audioKind === 'audio-gen' ? 'Décris les voix, la musique, les sons et les répliques à générer…'
+                      : model?.caps?.audioKind === 'separation' ? 'Décris les pistes à séparer (ex. voix, musique, bruitages)…'
+                        : model?.caps?.audioKind === 'dubbing' ? (model?.caps?.refs?.video?.min && !model?.caps?.refs?.audio?.max ? 'Relie une vidéo puis choisis la langue cible.' : 'Relie un audio ou une vidéo puis choisis la langue cible.')
+                          : model?.caps?.audioKind === 'isolation' ? 'Relie un audio ou une vidéo pour isoler la voix.'
+                            : model?.caps?.audioKind === 'voice-changer' ? 'Relie un audio puis choisis la voix.'
+                              : 'Décris ce que tu veux générer…')
                 : 'Décris l’image : sujet, lieu, cadrage, lumière, style… (glisse des images ici comme références)'}
           onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); if (!e.repeat) start(); } }} />
         {kind !== 'audio' && <MentionStrip value={prompt} candidates={mentionCandidates} onPick={() => textRef.current?.focus()} />}

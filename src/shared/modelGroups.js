@@ -3,6 +3,7 @@
 
 // Ordered rules: first match wins (HappyWan before Wan, GPT Image before GPT, Nano Banana before Gemini).
 const FAMILY_RULES = [
+  ['seed-audio', 'Seed Audio', /seed[\s-]?audio/i],
   ['seedance', 'Seedance', /seedance/i],
   ['happywan', 'HappyWan', /happy[\s-]?wan/i],
   ['wan', 'Wan', /(^|[\s\-_/])wan(\s*\d|\b)/i],
@@ -32,7 +33,8 @@ const FAMILY_RULES = [
   ['grok', 'Grok', /grok/i],
   ['llama', 'Llama', /llama/i],
   ['eleven', 'Eleven', /eleven/i],
-  ['audio-other', 'Audio', /audio isolation|dubbing|voice changer/i],
+  ['heygen', 'HeyGen', /heygen/i],
+  ['audio-other', 'Audio', /audio isolation|dubbing|voice changer|separate/i],
 ];
 
 export function modelFamily(m) {
@@ -42,6 +44,10 @@ export function modelFamily(m) {
   for (const text of [m.label || '', m.model || '']) {
     for (const [id, label, re] of FAMILY_RULES) if (re.test(text)) return { id, label };
   }
+  // Models whose display name does not carry the provider (e.g. MiniMax "Speech 2.x") use the engine.
+  const engine = String(m.caps?.engine || '').toLowerCase();
+  if (engine === 'minimax') return { id: 'minimax', label: 'MiniMax' };
+  if (engine === 'heygen') return { id: 'heygen', label: 'HeyGen' };
   const fam = m.caps?.family;
   if (fam === 'upup') return { id: 'upup', label: 'UpUp' };
   if (fam && !['guagu', 'other'].includes(fam)) return { id: String(fam), label: String(fam).charAt(0).toUpperCase() + String(fam).slice(1) };
@@ -92,7 +98,7 @@ export function modelChips(m) {
     if (caps.resolutions?.length) out.push(caps.resolutions.join(' · '));
     if (caps.counts?.length > 1) out.push(`1–${Math.max(...caps.counts)} par appel`);
   } else if (m?.kind === 'audio') {
-    const kindLabel = { tts: 'Synthèse vocale', music: 'Musique', sfx: 'Effets sonores', 'voice-changer': 'Changement de voix', isolation: 'Isolation vocale', dubbing: 'Doublage' }[caps.audioKind];
+    const kindLabel = { tts: 'Synthèse vocale', music: 'Musique', sfx: 'Effets sonores', 'voice-changer': 'Changement de voix', isolation: 'Isolation vocale', dubbing: 'Doublage', 'audio-gen': 'Audio génératif', separation: 'Séparation de pistes' }[caps.audioKind];
     if (kindLabel) out.push(kindLabel);
     if (caps.voices?.length) out.push(`${caps.voices.length} voix`);
     const dur = durationLabel(caps.seconds);
@@ -101,10 +107,20 @@ export function modelChips(m) {
     if (caps.loop) out.push('Boucle');
     if (caps.targetLanguages?.length) out.push(`${caps.targetLanguages.length} langues`);
     const r = caps.refs || {};
-    if (r.anyOf) out.push('1 audio ou vidéo');
-    else if (r.audio?.min) out.push('1 audio requis');
+    const refWord = (k, n) => `${n} ${k === 'image' ? `image${n > 1 ? 's' : ''}` : k === 'video' ? `vidéo${n > 1 ? 's' : ''}` : `audio${n > 1 ? 's' : ''}`}`;
+    if (r.anyOf) {
+      const kinds = r.anyOf[0] || [];
+      if (kinds.length === 2 && kinds.includes('audio') && kinds.includes('video') && (r.audio?.max || 0) <= 1 && (r.video?.max || 0) <= 1) out.push('1 audio ou vidéo');
+      else out.push(`Réf. ${kinds.map((k) => refWord(k, r[k]?.max || 1)).join(' / ')}`);
+    } else if (r.audio?.min) out.push('1 audio requis');
     else if (r.video?.min) out.push('1 vidéo requise');
-    else if (r.audio?.max || r.video?.max) out.push('Réf. audio/vidéo');
+    else {
+      const bits = [];
+      if (r.image?.max) bits.push(refWord('image', r.image.max));
+      if (r.video?.max) bits.push(refWord('video', r.video.max));
+      if (r.audio?.max) bits.push(refWord('audio', r.audio.max));
+      if (bits.length) out.push(`Réf. ${bits.join(' / ')}`);
+    }
     if (caps.requiresPrompt === false) out.push('Sans texte');
   } else if (caps.vision) out.push('Vision');
   return out;

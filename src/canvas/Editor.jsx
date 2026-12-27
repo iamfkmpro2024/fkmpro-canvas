@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from 'react';
 import { flushSync } from 'react-dom';
 import { ReactFlow, Background, BackgroundVariant, MiniMap, useNodesState, useEdgesState, useReactFlow, useViewport, addEdge, SelectionMode } from '@xyflow/react';
-import { Plus, Keyboard, Layers, Scan, History, Eraser, PanelLeftClose, PanelLeftOpen, Minus, Type, Image as ImageIcon, Video, Music, Upload, Home, Undo2, Redo2, Map as MapIcon, Copy, Trash2, Star, Download, Maximize2, Sparkles, Clipboard, MousePointerSquareDashed, Ungroup, Group, Check, CloudOff, Loader2, LayoutGrid, RefreshCw, Columns2, WandSparkles, BookUser, Calculator, Table2, Clapperboard, Scissors, Film, Move3d, Camera, Bot, Box as BoxIcon } from 'lucide-react';
+import { Plus, Keyboard, Layers, Scan, History, Eraser, PanelLeftClose, PanelLeftOpen, Minus, Type, Image as ImageIcon, Video, Music, Upload, Home, Undo2, Redo2, Map as MapIcon, Copy, Trash2, Star, Download, Maximize2, Sparkles, Clipboard, MousePointerSquareDashed, Ungroup, Group, Check, CloudOff, Loader2, LayoutGrid, RefreshCw, Columns2, WandSparkles, BookUser, Calculator, Table2, Clapperboard, Scissors, Film, Move3d, Camera, Bot, Box as BoxIcon, AlignStartVertical } from 'lucide-react';
 import { API } from '../api.js';
 import { go } from '../router.js';
 import { useApp, getState, setState, toast, confirmDialog, prefs } from '../store.js';
@@ -20,6 +20,7 @@ import Composer from './Composer.jsx';
 import Lightbox from './Lightbox.jsx';
 import { makeNode, nodeFromAsset, outputFromAsset, buildTextPrompt, widthFor } from './factory.js';
 import { SHORTCUTS } from './shortcuts.js';
+import useCanvasAutosave from './useCanvasAutosave.js';
 import AssetLibrary from '../panels/AssetLibrary.jsx';
 import HistoryPanel from '../panels/HistoryPanel.jsx';
 import CompareView from '../Compare.jsx';
@@ -29,13 +30,13 @@ import ContinuityPanel from './ContinuityPanel.jsx';
 import VideoTools from './VideoTools.jsx';
 import CreditOptimizer from './CreditOptimizer.jsx';
 import ImageEditMenu from './ImageEditMenu.jsx';
-import { REF_ROLES, roleSupport, roleLabel } from '../shared/multimodal.js';
-import { normalizeSpec } from '../shared/previz.js';
+import { REF_ROLES, roleSupport } from '../shared/multimodal.js';
+import { organizeCanvasLayout } from '../shared/canvasLayout.js';
 
 // Three.js (≈ 600 kB) is only loaded when the user opens the Prévis 3D studio.
 const Previz3D = lazy(() => import('./Previz3D.jsx'));
-import { registerCanvas, agentCreated } from '../agent/bridge.js';
-import { resolveNodeRef, nodeRefError, resolveModelRef, fitCanvas, clipText } from '../agent/canvasView.js';
+import { busyStatus, isGenerator, cleanNode, cleanEdge, parentsFirst, mergeGen, coverOf, sameGraph, findFreeSpot, copyGraphData } from './graph.js';
+import useCanvasAgentTools from './useCanvasAgentTools.js';
 
 const edgeTypes = { flow: FlowEdge };
 // Stable props for React Flow (inline arrays would make it re-register its key listeners on every render).
@@ -46,52 +47,11 @@ const RF_PAN_BUTTONS = [1];
 const RF_LINE_STYLE = { stroke: 'var(--accent)', strokeWidth: 2 };
 const RF_EDGE_OPTIONS = { type: 'flow' };
 const overlayOpen = () => !!document.querySelector('.modal-backdrop, .lightbox');
-const busyStatus = (s) => s === 'queued' || s === 'running';
 const ORPHAN_GRACE = 60000; // a busy node without job id gets this long for its job to show up on the server
-const GEN_KEYS = ['outputs', 'current', 'status', 'progress', 'statusText', 'error', 'jobId', 'modelLabel'];
-const isGenerator = (n) => !!n && ['image', 'video', 'text', 'audio'].includes(n.type);
 const isEditable = (el) => !!el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
 const focusComposer = (delay = 120) => setTimeout(() => document.querySelector('.canvas-composer textarea')?.focus(), delay);
 // Fit the view inside the free area (toolbar on the left, header on top, composer at the bottom).
 const fitOptions = (extra = {}) => ({ padding: { top: '96px', left: '96px', right: '64px', bottom: document.querySelector('.canvas-composer') ? '290px' : '84px' }, duration: 300, ...extra });
-
-// 'missing' is checked again at each load (a server restart must not mark files deleted forever).
-const cleanData = (d) => (d?.outputs?.some((o) => o.missing) ? { ...d, outputs: d.outputs.map(({ missing, ...o }) => o) } : d);
-function cleanNode(n) {
-  const o = { id: n.id, type: n.type, position: { x: Math.round(n.position.x), y: Math.round(n.position.y) }, data: cleanData(n.data) };
-  if (n.width) o.width = Math.round(n.width);
-  if (n.height) o.height = Math.round(n.height);
-  if (n.parentId) { o.parentId = n.parentId; if (n.extent) o.extent = n.extent; }
-  if (n.zIndex !== undefined) o.zIndex = n.zIndex;
-  if (n.style) o.style = n.style;
-  return o;
-}
-// The role of a reference (identité, caméra, voix…) lives on its link; nothing else of the edge data is saved.
-const cleanEdge = (e) => ({ id: e.id, source: e.source, target: e.target, type: 'flow', ...(e.sourceHandle ? { sourceHandle: e.sourceHandle } : {}), ...(e.targetHandle ? { targetHandle: e.targetHandle } : {}), ...(e.data?.role && e.data.role !== 'auto' ? { data: { role: e.data.role, kind: e.data.kind } } : {}) });
-// React Flow needs parent (group) nodes before their children.
-const parentsFirst = (ns) => [...ns.filter((n) => n.type === 'group'), ...ns.filter((n) => n.type !== 'group')];
-
-// Undo/redo must never lose a generation result: the job state comes from the current node, and every
-// output that arrived after the snapshot was taken (stamped addedAt) is kept on top of the snapshot's outputs.
-function mergeGen(snapNode, cur, at = 0) {
-  if (!cur) return { ...snapNode, selected: false };
-  const data = { ...snapNode.data };
-  for (const k of GEN_KEYS) if (k !== 'outputs' && k !== 'current' && k in cur.data) data[k] = cur.data[k];
-  const have = new Set((data.outputs || []).map((o) => o.id));
-  const newer = (cur.data.outputs || []).filter((o) => !have.has(o.id) && (o.addedAt || 0) > at);
-  if (newer.length) { data.outputs = [...(data.outputs || []), ...newer]; data.current = data.outputs.length - 1; }
-  if (cur.type === 'text' && (cur.data.jobId !== snapNode.data.jobId || (cur.data.textAt || 0) > at)) { data.text = cur.data.text; data.versions = cur.data.versions; data.textAt = cur.data.textAt; }
-  // Keep React Flow's measured size: the DOM node is reused, so it will not be re-measured, and an
-  // unmeasured node hides its edges.
-  return { ...snapNode, data, selected: cur.selected, ...(cur.measured ? { measured: cur.measured } : {}) };
-}
-function coverOf(nodes) {
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    const o = currentOutput(nodes[i]);
-    if (nodes[i].type === 'image' && o && !o.missing) return o.id;
-  }
-  return null;
-}
 
 function ZoomBar({ onUndo, onRedo, canUndo, canRedo, minimap, setMinimap }) {
   const rf = useReactFlow();
@@ -118,7 +78,6 @@ export default function Editor({ doc, query }) {
   const [nodes, setNodes, onNodesChangeBase] = useNodesState(parentsFirst(doc.nodes || []));
   const [edges, setEdges, onEdgesChangeBase] = useEdgesState((doc.edges || []).map(cleanEdge));
   const [name, setName] = useState(doc.name);
-  const [saveState, setSaveState] = useState('saved');
   const [panel, setPanel] = useState(null);
   const [libraryTarget, setLibraryTarget] = useState(null);
   const [menu, setMenu] = useState(null);
@@ -161,87 +120,25 @@ export default function Editor({ doc, query }) {
   const [minimap, setMinimap] = useState(prefs.get('canvas.minimap', false));
   const [enhancing, setEnhancing] = useState(false);
   const [histTick, setHistTick] = useState(0);
-  const [dirtyTick, setDirtyTick] = useState(0);
   const wrapper = useRef(null);
   const addBtn = useRef(null);
   const nodesRef = useRef(nodes); nodesRef.current = nodes;
   const edgesRef = useRef(edges); edgesRef.current = edges;
   const nameRef = useRef(name); nameRef.current = name;
-  const dirtyRef = useRef(false);
   const clipboardRef = useRef(null);
   const mouseRef = useRef({ x: window.innerWidth / 2, y: window.innerHeight / 2 });
   const hist = useRef({ past: [], future: [] });
 
   // ------------------------------------------------------------ autosave
-  // Saves run one after the other and carry the version they replace (baseUpdatedAt): the server answers 409
-  // when another tab saved in between, instead of silently overwriting that work.
-  const baseRef = useRef(doc.updatedAt);
-  const queueRef = useRef(Promise.resolve());
-  const inFlight = useRef(0);
-  const forceRef = useRef(false);
-  const conflictOpen = useRef(false);
-  const markDirty = useCallback(() => { dirtyRef.current = true; setDirtyTick((t) => t + 1); }, []);
-  const onConflict = useCallback(async () => {
-    if (conflictOpen.current) return;
-    conflictOpen.current = true; setSaveState('error');
-    const reload = await confirmDialog({ title: 'Canevas modifié ailleurs', message: 'Ce canevas a été enregistré depuis un autre onglet ou une autre fenêtre. Recharge pour retrouver cette version, ou garde la tienne (elle remplacera l’autre).', confirmLabel: 'Recharger', cancelLabel: 'Garder ma version', initialFocus: 'none' });
-    conflictOpen.current = false;
-    if (reload) { dirtyRef.current = false; window.location.reload(); return; }
-    forceRef.current = true; dirtyRef.current = true; markDirty();
-    saveRef.current?.(); // direct: the editor may already be closed (conflict on the save made when leaving)
-  }, [markDirty]);
-  const saveRef = useRef(null);
-  const retryRef = useRef({ timer: null, n: 0 });
-  const save = useCallback((opts = {}) => {
-    const run = async () => {
-      if (!dirtyRef.current || conflictOpen.current) return;
-      dirtyRef.current = false;
-      setSaveState('saving');
-      let viewport; try { viewport = rf.getViewport(); } catch { /* editor closed: keep the saved one */ }
-      const body = { name: nameRef.current, nodes: nodesRef.current.map(cleanNode), edges: edgesRef.current.map(cleanEdge), ...(viewport ? { viewport } : {}), cover: coverOf(nodesRef.current), ...(forceRef.current ? {} : { baseUpdatedAt: baseRef.current }) };
-      // keepalive (page closing) only works for small bodies: browsers refuse more than 64 KB.
-      const keepalive = !!opts.keepalive && JSON.stringify(body).length < 60000;
-      inFlight.current++;
-      try {
-        const r = await API.saveCanvas(doc.id, body, { keepalive });
-        baseRef.current = r.updatedAt; forceRef.current = false; retryRef.current.n = 0;
-        setSaveState(dirtyRef.current ? 'dirty' : 'saved');
-      } catch (e) {
-        dirtyRef.current = true;
-        if (e.status === 409) { onConflict(); return; }
-        setSaveState('error');
-        if (opts.keepalive) return;
-        const rt = retryRef.current; rt.n++;
-        if (rt.n === 1) toast(`Sauvegarde impossible : ${e.message} — nouvel essai automatique.`, 'error');
-        clearTimeout(rt.timer); // unsaved work is retried (server restarting, disk busy…), even after leaving the canvas
-        if (rt.n <= 12) rt.timer = setTimeout(() => { if (dirtyRef.current) saveRef.current?.(); }, Math.min(30000, 2000 * 2 ** Math.min(rt.n, 4)));
-      } finally { inFlight.current--; }
-    };
-    queueRef.current = queueRef.current.then(run, run);
-    return queueRef.current;
-  }, [doc.id, rf, onConflict]);
-  saveRef.current = save;
-  useEffect(() => {
-    if (!dirtyTick) return undefined;
-    setSaveState('dirty');
-    const t = setTimeout(save, 700);
-    return () => clearTimeout(t);
-  }, [dirtyTick, save]);
-  useEffect(() => {
-    // Closing or reloading the tab with unsaved work: try a last save and let the browser ask for confirmation.
-    const onUnload = (e) => {
-      if (!dirtyRef.current && !inFlight.current) return;
-      if (dirtyRef.current) save({ keepalive: true });
-      e.preventDefault(); e.returnValue = '';
-    };
-    window.addEventListener('beforeunload', onUnload);
-    // Leaving the canvas inside the app: the page stays alive, so a normal request finishes the save.
-    return () => { window.removeEventListener('beforeunload', onUnload); if (dirtyRef.current) save(); };
-  }, [save]);
+  const { saveState, markDirty } = useCanvasAutosave({
+    docId: doc.id,
+    initialUpdatedAt: doc.updatedAt,
+    rf,
+    getSnapshot: () => ({ name: nameRef.current, nodes: nodesRef.current.map(cleanNode), edges: edgesRef.current.map(cleanEdge), cover: coverOf(nodesRef.current) }),
+  });
 
   // ------------------------------------------------------------ undo / redo
   const snap = () => ({ at: Date.now(), nodes: nodesRef.current.map(cleanNode), edges: edgesRef.current.map(cleanEdge) });
-  const sameGraph = (a, b) => !!a && !!b && JSON.stringify([a.nodes, a.edges]) === JSON.stringify([b.nodes, b.edges]);
   const record = useCallback(() => {
     const h = hist.current; const s = snap();
     if (sameGraph(h.past[h.past.length - 1], s)) return;
@@ -292,12 +189,7 @@ export default function Editor({ doc, query }) {
   // First free spot near (x, y) for a w×h box, searching downwards (or rightwards) so new nodes never overlap.
   const freeSpot = (x, y, w = 340, h = 280, dir = 'down', extra = []) => {
     const rects = [...nodesRef.current.filter((n) => !n.parentId).map((n) => { const p = absPos(n); const s = nodeSize(n); return { x: p.x, y: p.y, w: s.w, h: s.h }; }), ...extra];
-    const hit = (px, py) => rects.some((r) => px < r.x + r.w + 40 && px + w + 40 > r.x && py < r.y + r.h + 40 && py + h + 40 > r.y);
-    for (let i = 0; i < 60; i++) {
-      const px = dir === 'right' ? x + i * 80 : x; const py = dir === 'down' ? y + i * 70 : y;
-      if (!hit(px, py)) return { x: px, y: py };
-    }
-    return { x, y };
+    return findFreeSpot(rects, x, y, w, h, dir);
   };
   const select = useCallback((id, withComposer) => {
     setNodes((ns) => ns.map((n) => (n.selected === (n.id === id) ? n : { ...n, selected: n.id === id })));
@@ -737,18 +629,7 @@ export default function Editor({ doc, query }) {
     rf.setCenter(p.x + sz.w / 2, p.y + sz.h / 2, { zoom: Math.max(0.6, rf.getZoom()), duration: 350 });
   }, [rf]);
 
-  function selectionWithChildren() {
-    const ns = nodesRef.current;
-    const ids = new Set(ns.filter((n) => n.selected).map((n) => n.id));
-    for (const n of ns) if (n.parentId && ids.has(n.parentId)) ids.add(n.id);
-    return ns.filter((n) => ids.has(n.id));
-  }
-  function copyData() {
-    const sel = selectionWithChildren();
-    if (!sel.length) return null;
-    const ids = new Set(sel.map((n) => n.id));
-    return { fkmCanvas: 1, nodes: sel.map(cleanNode), edges: edgesRef.current.filter((e) => ids.has(e.source) && ids.has(e.target)).map(cleanEdge), incoming: edgesRef.current.filter((e) => !ids.has(e.source) && ids.has(e.target)).map(cleanEdge) };
-  }
+  const copyData = () => copyGraphData(nodesRef.current, edgesRef.current);
   function pasteData(data, at) {
     if (!data?.nodes?.length) return;
     record();
@@ -807,6 +688,34 @@ export default function Editor({ doc, query }) {
       return { ...rest, position: { x: n.position.x + g.position.x, y: n.position.y + g.position.y } };
     }));
     markDirty();
+  }
+  // Automatic canvas organisation: images together, videos together, notes/texts together, audios together,
+  // existing groups kept intact. Links and contents are untouched; one Ctrl Z restores the previous layout.
+  function organizeCanvas() {
+    if (!nodesRef.current.length) { toast('Aucun nœud à organiser.', 'info'); return; }
+    const layout = organizeCanvasLayout(nodesRef.current, (n) => {
+      const measured = rf.getInternalNode(n.id)?.measured;
+      if (measured?.width && measured?.height) return { w: measured.width, h: measured.height };
+      const sz = nodeSize(n);
+      // Off-screen nodes may not be measured yet (onlyRenderVisibleElements): estimate a safe size from type/ratio.
+      if (n.type === 'image' || n.type === 'video') {
+        const out = currentOutput(n);
+        const ratio = String(n.data?.params?.ratio || (out?.width && out?.height ? `${out.width}:${out.height}` : null) || (n.type === 'image' ? '1:1' : '16:9'));
+        const [rw, rh] = ratio.split(':').map(Number);
+        const content = rw && rh ? (sz.w * rh) / rw : sz.w * 0.56;
+        return { w: sz.w, h: Math.max(sz.h, Math.round(content) + 84) };
+      }
+      if (n.type === 'text') return { w: sz.w, h: Math.max(sz.h, 220) };
+      if (n.type === 'audio') return { w: sz.w, h: Math.max(sz.h, 170) };
+      return sz;
+    });
+    if (!layout.changed) { toast('Le canevas est déjà rangé par type.', 'info'); return; }
+    record();
+    setNodes((ns) => ns.map((n) => (layout.positions[n.id] ? { ...n, position: layout.positions[n.id] } : n)));
+    markDirty();
+    const summary = layout.sections.map((sec) => `${sec.count} ${sec.count > 1 ? sec.many : sec.one}`).join(' · ');
+    toast(`Canevas réorganisé : ${summary}.`, 'success', 5000);
+    requestAnimationFrame(() => { setTimeout(() => { try { rf.fitView(fitOptions({ duration: 450 })); } catch { /* canvas closed */ } }, 70); });
   }
   async function clearCanvas() {
     if (!nodesRef.current.length) return;
@@ -1077,6 +986,11 @@ export default function Editor({ doc, query }) {
     { title: 'Fichiers' },
     { icon: Upload, label: 'Importer depuis le PC…', onClick: () => pickFiles((f) => importFiles(f, pos)) },
     { icon: Layers, label: 'Depuis la bibliothèque…', onClick: () => { setLibraryTarget(null); setPanel('library'); } },
+    ...(pos ? [] : [
+      'divider',
+      { title: 'Organisation' },
+      { icon: AlignStartVertical, label: 'Réorganiser le canevas par type', onClick: organizeCanvas },
+    ]),
   ];
   const plusMenu = useCallback((id, e) => setMenu({
     point: { x: e.clientX, y: e.clientY },
@@ -1184,6 +1098,7 @@ export default function Editor({ doc, query }) {
         { icon: Copy, label: 'Dupliquer', hint: 'Ctrl D', onClick: duplicate },
         multi && { icon: Group, label: 'Grouper', hint: 'Ctrl G', onClick: groupSelection },
         (n.type === 'group' || n.parentId) && { icon: Ungroup, label: 'Dégrouper', hint: 'Ctrl Maj G', onClick: ungroupSelection },
+        { icon: AlignStartVertical, label: 'Réorganiser le canevas par type', onClick: organizeCanvas },
         'divider',
         { icon: Trash2, label: 'Supprimer', hint: 'Suppr', danger: true, onClick: deleteSelection },
       ].filter(Boolean),
@@ -1192,146 +1107,10 @@ export default function Editor({ doc, query }) {
 
   // ------------------------------------------------------------ agent tools (this canvas)
   // The agent never writes the canvas file itself: it asks this editor, which stays the only writer.
-  // (nameRef: defined with the autosave, always the current canvas name)
-  const agentFns = useRef({}); agentFns.current = { generate, continueScene, setAlias, setEdgeRole, focusNode, select, removeEdge, addNode, addAssetsAsNodes, patchData, isValidConnection, record, markDirty, syncJobsNow };
-  useEffect(() => registerCanvas({
-    canvasId: doc.id,
-    name: () => nameRef.current,
-    selection: () => nodesRef.current.filter((n) => n.selected).map((n) => ({ id: n.id, title: n.data?.title, type: n.type })),
-    handlers: {
-      // a: { nodeId } = one node in full (whole prompt, position, its links); { offset } = next page of a big canvas.
-      // The result always fits the tool-result limit: long prompts are shortened (promptChars gives the real length) and
-      // the links are listed as "source>cible:rôle" — the old output was cut mid-JSON on large canvases (links and last nodes lost).
-      read_canvas: async (a = {}) => {
-        if (nodesRef.current.some((n) => n.data?.jobId && (busyStatus(n.data.status) || n.data.status === 'error'))) await agentFns.current.syncJobsNow();
-        const summ = (n, L = { prompt: 300, text: 400 }, full = false) => {
-          const o = currentOutput(n); const d = n.data || {};
-          const p = d.prompt ? clipText(d.prompt, full ? 6000 : L.prompt) : null; const t = n.type === 'text' && d.text ? clipText(d.text, full ? 6000 : L.text) : null;
-          return { id: n.id, type: n.type, title: d.title, ...(d.alias ? { alias: d.alias } : {}), ...(p ? { prompt: p.value, ...(p.chars ? { promptChars: p.chars } : {}) } : {}), ...(t ? { text: t.value, ...(t.chars ? { textChars: t.chars } : {}) } : {}), ...(d.modelId ? { modelId: d.modelId } : {}), ...(d.params ? { params: d.params } : {}), status: d.source === 'upload' || d.source === 'derived' ? 'fichier' : d.status, ...(o && !o.missing ? { file: { assetId: o.id, kind: o.kind, ...(o.width ? { size: `${o.width}x${o.height}` } : {}), ...(o.duration ? { duration: o.duration } : {}) } } : {}), ...((d.outputs?.length || 0) > 1 ? { versions: d.outputs.length } : {}), ...(d.cast?.length ? { cast: d.cast } : {}), ...(d.audio ? { audio: true } : {}), ...(d.error ? { error: d.error.slice(0, 200) } : {}), ...(d.jobId ? { jobId: d.jobId } : {}), ...(full ? { position: { x: Math.round(n.position.x), y: Math.round(n.position.y) } } : {}) };
-        };
-        const es = edgesRef.current;
-        const line = (e) => ({ source: e.source, target: e.target, ...(e.data?.role ? { role: e.data.role } : {}) });
-        if (a.nodeId !== undefined && a.nodeId !== null && a.nodeId !== '') {
-          const n = resolveNodeRef(nodesRef.current, a.nodeId);
-          if (!n) return { error: nodeRefError(a.nodeId) };
-          return { canvas: { id: doc.id, name: nameRef.current }, node: summ(n, undefined, true), links: es.filter((e) => e.source === n.id || e.target === n.id).map((e) => { const l = line(e); return `${l.source}>${l.target}${l.role ? `:${l.role}` : ''}`; }), summary: `« ${n.data?.title || n.id} » en détail` };
-        }
-        const ns = nodesRef.current.filter((n) => n.type !== 'group');
-        const page = fitCanvas({ nodes: ns, edges: es.map(line), summarize: (n, L) => summ(n, L), offset: a.offset });
-        return { canvas: { id: doc.id, name: nameRef.current }, ...page, selected: ns.filter((n) => n.selected).map((n) => n.id), summary: `${ns.length} nœuds, ${es.length} liens${page.next !== undefined ? ` (liste partielle : suite à partir de ${page.next})` : ''}` };
-      },
-      add_node: async (a) => {
-        const F = agentFns.current;
-        const type = ['image', 'video', 'text', 'audio'].includes(a.type) ? a.type : null;
-        if (!type) return { error: 'type invalide (image, video, text ou audio).' };
-        const near = a.near && resolveNodeRef(nodesRef.current, a.near);
-        let pos;
-        if (near) { const p = absPos(near); const sz = nodeSize(near); pos = freeSpot(p.x + sz.w + 120, p.y, 320, 260); } else { const c = centerPos(); pos = freeSpot(c.x, c.y, 320, 260); }
-        let node;
-        if (a.assetId) {
-          let asset; try { asset = await API.asset(a.assetId); } catch (e) { return { error: e.message }; }
-          node = F.addAssetsAsNodes([asset], { position: pos })?.[0];
-          if (node && a.title) F.patchData(node.id, { title: String(a.title).slice(0, 120) });
-        } else {
-          const cat = getState().catalog;
-          const data = { ...(a.title ? { title: String(a.title).slice(0, 120) } : {}), ...(type === 'text' ? { text: String(a.prompt || '') } : { prompt: String(a.prompt || '') }) };
-          if (a.modelId) { const r = resolveModelRef(cat?.[type] || [], a.modelId, `un nœud ${type}`); if (r.error) return { error: r.error }; data.modelId = r.model.id; }
-          const params = {}; for (const k of ['ratio', 'seconds', 'resolution', 'count']) if (a[k] !== undefined && a[k] !== null && a[k] !== '') params[k] = k === 'seconds' || k === 'count' ? Number(a[k]) : String(a[k]);
-          for (const k of ['voice', 'targetLang']) if (typeof a[k] === 'string' && a[k]) params[k] = a[k];
-          for (const k of ['instrumental', 'loop']) if (typeof a[k] === 'boolean') params[k] = a[k];
-          if (Object.keys(params).length) data.params = { ...(newNodeData(type).params || {}), ...params };
-          node = F.addNode(type, pos, data, { noSelect: true });
-        }
-        if (!node) return { error: 'Nœud non créé.' };
-        agentCreated.add(node.id);
-        if (a.alias) F.setAlias(node.id, String(a.alias).replace(/^@/, ''));
-        return { nodeId: node.id, summary: `Nœud ${KIND_LABEL[node.type] || node.type} « ${a.title || node.data.title} » créé` };
-      },
-      update_node: (a) => {
-        const F = agentFns.current;
-        const n = resolveNodeRef(nodesRef.current, a.nodeId);
-        if (!n) return { error: nodeRefError(a.nodeId) };
-        const patch = {};
-        if (a.title !== undefined) patch.title = String(a.title).slice(0, 120) || n.data.title;
-        if (a.prompt !== undefined) { if (n.type === 'text') patch.text = String(a.prompt); else patch.prompt = String(a.prompt); }
-        if (a.modelId !== undefined) { const r = resolveModelRef(getState().catalog?.[n.type] || [], a.modelId, `un nœud ${n.type}`); if (r.error) return { error: r.error }; patch.modelId = r.model.id; }
-        const params = {}; for (const k of ['ratio', 'seconds', 'resolution', 'count']) if (a[k] !== undefined && a[k] !== null && a[k] !== '') params[k] = k === 'seconds' || k === 'count' ? Number(a[k]) : String(a[k]);
-        for (const k of ['voice', 'targetLang']) if (typeof a[k] === 'string' && a[k]) params[k] = a[k];
-        for (const k of ['instrumental', 'loop']) if (typeof a[k] === 'boolean') params[k] = a[k];
-        if (Object.keys(params).length) patch.params = { ...(n.data.params || {}), ...params };
-        if (Array.isArray(a.cast)) patch.cast = a.cast.filter((id) => sheetsRef.current.some((sh) => sh.id === id));
-        if (a.audio && typeof a.audio === 'object') patch.audio = a.audio;
-        if (Object.keys(patch).length) F.patchData(n.id, patch, true);
-        if (a.alias !== undefined) F.setAlias(n.id, String(a.alias || '').replace(/^@/, ''));
-        return { ok: true, summary: `« ${patch.title || n.data.title} » modifié` };
-      },
-      connect: (a) => {
-        const F = agentFns.current;
-        // source / target: id, @alias or exact title (the agent writes them the way the prompts do)
-        const sN = resolveNodeRef(nodesRef.current, a.source); const tN = resolveNodeRef(nodesRef.current, a.target);
-        if (!sN) return { error: nodeRefError(a.source, 'Source') };
-        if (!tN) return { error: nodeRefError(a.target, 'Cible') };
-        const role = a.role && a.role !== 'auto' ? a.role : null;
-        if (role && !(REF_ROLES[sN.type] || []).some((r) => r.id === role)) return { error: `Rôle « ${role} » impossible pour un nœud ${sN.type}.` };
-        const existing = edgesRef.current.find((e) => e.source === sN.id && e.target === tN.id);
-        if (existing) { if (role) F.setEdgeRole(existing.id, role); return { edgeId: existing.id, summary: 'Lien déjà présent' + (role ? ` : rôle ${roleLabel(sN.type, role)}` : '') }; }
-        if (!F.isValidConnection({ source: sN.id, target: tN.id })) return { error: 'Lien impossible (même nœud, groupe ou lien déjà présent).' };
-        F.record();
-        const id = uid('e');
-        setEdges((es) => [...es, { id, source: sN.id, target: tN.id, type: 'flow', ...(role ? { data: { role, kind: sN.type } } : {}) }]);
-        F.markDirty();
-        return { edgeId: id, summary: `« ${sN.data.title} » → « ${tN.data.title} »${role ? ` (${roleLabel(sN.type, role)})` : ''}` };
-      },
-      disconnect: (a) => {
-        const sId = a.edgeId ? null : resolveNodeRef(nodesRef.current, a.source)?.id; const tId = a.edgeId ? null : resolveNodeRef(nodesRef.current, a.target)?.id;
-        const e = edgesRef.current.find((x) => (a.edgeId ? x.id === a.edgeId : !!sId && !!tId && x.source === sId && x.target === tId));
-        if (!e) return { error: 'Lien introuvable.' };
-        agentFns.current.removeEdge(e.id);
-        return { ok: true, summary: 'Lien supprimé' };
-      },
-      delete_nodes: async (a) => {
-        const ids = [...new Set((Array.isArray(a.nodeIds) ? a.nodeIds : []).map((ref) => resolveNodeRef(nodesRef.current, ref)?.id).filter(Boolean))];
-        if (!ids.length) return { error: 'Aucun de ces nœuds n’existe.' };
-        const foreign = ids.filter((id) => !agentCreated.has(id));
-        if (foreign.length) {
-          const titles = foreign.map((id) => `« ${nodesRef.current.find((n) => n.id === id)?.data?.title} »`).join(', ');
-          if (!(await confirmDialog({ title: 'L’agent veut supprimer des nœuds', message: `Supprimer ${titles} ? (Ctrl Z permet d’annuler ensuite.)`, confirmLabel: 'Supprimer', danger: true, initialFocus: 'cancel' }))) return { cancelled: true, summary: 'Suppression refusée' };
-        }
-        agentFns.current.record();
-        await rf.deleteElements({ nodes: ids.map((id) => ({ id })) });
-        return { deleted: ids.length, summary: `${ids.length} nœud${ids.length > 1 ? 's' : ''} supprimé${ids.length > 1 ? 's' : ''}` };
-      },
-      // ctx (from the agent panel): { mode: 'auto' | 'guided', budgetLeft, signal } of the agent's run.
-      generate: async (a, ctx = {}) => {
-        const nodeId = resolveNodeRef(nodesRef.current, a.nodeId)?.id; // id, @alias or exact title
-        if (!nodeId) return { error: nodeRefError(a.nodeId) };
-        const targetBusy = () => busyStatus(nodesRef.current.find((n) => n.id === nodeId)?.data?.status);
-        // A reference still being generated (or finished but not applied here yet) must never be skipped or replaced
-        // by its previous version: sync with the server first, then refuse while it is not ready.
-        const notReady = () => edgesRef.current.filter((e) => e.target === nodeId).map((e) => nodesRef.current.find((n) => n.id === e.source))
-          .filter((n) => n && ((['image', 'video', 'audio'].includes(n.type) && (busyStatus(n.data?.status) || (!currentOutput(n) && n.data?.jobId))) || (n.type === 'text' && busyStatus(n.data?.status))));
-        if (notReady().length || targetBusy()) await agentFns.current.syncJobsNow(); // results applied at once (flushSync)
-        if (ctx.signal?.aborted) return { cancelled: true, summary: 'Agent arrêté : rien n’a été lancé' };
-        const waiting = notReady();
-        if (waiting.length) return { error: `Référence pas encore prête : ${waiting.map((n) => `« ${n.data?.title || n.id} »${n.data?.status === 'error' ? ' (en échec : à régénérer)' : ' (génération en cours)'}`).join(', ')}. Attends-la avec wait_jobs, puis relance generate.` };
-        const auto = ctx.mode === 'auto';
-        const st = getState().settings;
-        const r = await agentFns.current.generate(nodeId, auto
-          ? { agent: true, budgetLeft: Number.isFinite(ctx.budgetLeft) ? ctx.budgetLeft : 0, reason: 'lancée par l’agent', signal: ctx.signal }
-          : { agent: true, forceConfirm: st?.agent?.confirmGenerations !== false, reason: 'demandée par l’agent', signal: ctx.signal });
-        return { ...r, summary: r?.cancelled ? (auto ? 'Génération non lancée (refusée dans l’application)' : 'Génération refusée par l’utilisateur') : r?.error ? r.error : `Génération lancée (${r?.model || ''})` };
-      },
-      continue_scene: async (a) => { const src = resolveNodeRef(nodesRef.current, a.nodeId); if (!src) return { error: nodeRefError(a.nodeId) }; if (busyStatus(src.data?.status) || (!currentOutput(src) && src.data?.jobId)) await agentFns.current.syncJobsNow(); const r = await agentFns.current.continueScene(src.id); return { ...r, summary: r?.error || 'Scène suivante préparée (dernière image + nouveau nœud vidéo)' }; },
-      focus_node: (a) => { const n = resolveNodeRef(nodesRef.current, a.nodeId); if (!n) return { error: nodeRefError(a.nodeId) }; if (!isEditable(document.activeElement)) agentFns.current.select(n.id); agentFns.current.focusNode(n.id); return { ok: true, summary: 'Nœud centré' }; },
-      open_previz: (a) => {
-        const spec = a?.spec && typeof a.spec === 'object' && !Array.isArray(a.spec) ? a.spec : null;
-        if (!spec) return { error: 'spec manquante : donne un objet { template, pins, props, shots… }.' };
-        const sp = normalizeSpec(spec);
-        setPreviz({ key: uid('pv'), spec: sp });
-        return { ok: true, summary: `Prévis 3D ouvert avec ${sp.shots.length} plan(s), ${sp.pins.length} pin(s) et ${sp.props.length} objet(s) sur ${sp.template}. L’utilisateur vérifie puis clique « Exporter en MP4 vers le canevas » : le MP4 devient un nœud vidéo (@Video1).` };
-      },
-    },
-  }), [doc.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useCanvasAgentTools({
+    docId: doc.id, rf, nodesRef, edgesRef, nameRef, sheetsRef, setEdges, setPreviz,
+    fns: { generate, continueScene, setAlias, setEdgeRole, focusNode, select, removeEdge, addNode, addAssetsAsNodes, patchData, isValidConnection, record, markDirty, syncJobsNow, absPos, nodeSize, freeSpot, centerPos, newNodeData },
+  });
 
   // ------------------------------------------------------------ keyboard + clipboard
   useEffect(() => {
@@ -1489,6 +1268,7 @@ export default function Editor({ doc, query }) {
         'divider',
         clipboardRef.current && { icon: Clipboard, label: 'Coller ici', onClick: () => pasteData(clipboardRef.current, pos) },
         { icon: MousePointerSquareDashed, label: 'Tout sélectionner', hint: 'Ctrl A', onClick: () => setNodes((ns) => ns.map((n) => ({ ...n, selected: true }))) },
+        { icon: AlignStartVertical, label: 'Réorganiser le canevas par type', onClick: organizeCanvas },
         { icon: Scan, label: 'Ajuster la vue', hint: 'Maj 1', onClick: () => rf.fitView(fitOptions()) },
       ].filter(Boolean),
     });
@@ -1538,6 +1318,7 @@ export default function Editor({ doc, query }) {
             <IconButton icon={BookUser} label="Continuité : personnages, décors (K)" onClick={() => setMm({ type: 'continuity' })} />
             <IconButton icon={Table2} label="Capacités des modèles vidéo" onClick={() => setMm({ type: 'caps' })} />
             <IconButton icon={Calculator} label="Optimiseur de crédits" onClick={() => setMm({ type: 'optimizer' })} />
+            <IconButton icon={AlignStartVertical} label="Réorganiser le canevas par type" onClick={organizeCanvas} disabled={!nodes.length} />
             <IconButton icon={Scan} label="Ajuster la vue (Maj 1)" onClick={() => rf.fitView(fitOptions())} />
             <IconButton icon={History} label="Historique des générations" onClick={() => setPanel('history')} />
             <span className="tb-sep" />

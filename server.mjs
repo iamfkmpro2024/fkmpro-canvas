@@ -23,11 +23,11 @@ const VERSION = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'package.json'), '
 const args = process.argv.slice(2);
 const argVal = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
 const BASE_PORT = Number(argVal('--port') || process.env.PORT || 47700);
+const LISTEN_HOST = String(process.env.FKM_HOST || '127.0.0.1').trim() || '127.0.0.1';
 const OPEN = !args.includes('--no-open') && process.env.FKM_NO_OPEN !== '1';
 const DIST = path.join(APP_DIR, 'dist');
-const TOKEN_FILE = path.join(DATA_DIR, '.session-token');
-// A fresh session token on every start (open tabs recover it after the 403 retry); file kept 0600.
-const TOKEN = (() => { const t = crypto.randomBytes(24).toString('hex'); fs.mkdirSync(DATA_DIR, { recursive: true }); try { fs.writeFileSync(TOKEN_FILE, t, { mode: 0o600 }); fs.chmodSync(TOKEN_FILE, 0o600); } catch { /* read-only data folder: the token still works for this run */ } return t; })();
+// A fresh session token on every start, never persisted to disk.
+const TOKEN = crypto.randomBytes(24).toString('hex');
 let PORT = BASE_PORT;
 
 // ---------------------------------------------------------------- helpers
@@ -67,8 +67,33 @@ function serveFile(req, res, file, { immutable = false } = {}) {
   if (req.method === 'HEAD') return res.end();
   stream(res, file);
 }
-const allowedHosts = () => new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`]);
-const allowedOrigins = () => new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`, ...(process.env.FKM_DEV_ORIGIN ? [process.env.FKM_DEV_ORIGIN] : [])]);
+// Public deployment: FKM_PUBLIC_URL/FKM_DEV_ORIGIN (comma-separated allowed) add their hosts + origins,
+// FKM_ALLOWED_HOSTS adds extra Host headers (www., proxy hostname…).
+const PUBLIC_ORIGINS = [process.env.FKM_DEV_ORIGIN, process.env.FKM_PUBLIC_URL]
+  .filter(Boolean).flatMap((v) => String(v).split(',')).map((v) => v.trim().replace(/\/+$/, '')).filter(Boolean);
+const EXTRA_HOSTS = (() => {
+  const out = [];
+  for (const o of PUBLIC_ORIGINS) { try { out.push(new URL(o).host.toLowerCase()); } catch { /* ignore */ } }
+  for (const h of String(process.env.FKM_ALLOWED_HOSTS || '').split(',')) { const v = h.trim().toLowerCase(); if (v) out.push(v); }
+  return out;
+})();
+const allowedHosts = () => new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, ...EXTRA_HOSTS]);
+const allowedOrigins = () => new Set([`http://127.0.0.1:${PORT}`, `http://localhost:${PORT}`, ...PUBLIC_ORIGINS]);
+// Optional HTTP Basic Auth gate for public deployments (FKM_BASIC_PASSWORD; user defaults to "videowise").
+const BASIC_USER = process.env.FKM_BASIC_USER || 'videowise';
+const BASIC_HASH = (() => {
+  const pw = process.env.FKM_BASIC_PASSWORD;
+  return pw ? crypto.createHash('sha256').update(`${BASIC_USER}:${pw}`).digest() : null;
+})();
+function isAuthorized(req) {
+  if (!BASIC_HASH) return true;
+  const m = /^Basic\s+([A-Za-z0-9+/=]+)\s*$/i.exec(String(req.headers.authorization || ''));
+  if (!m) return false;
+  let decoded = '';
+  try { decoded = Buffer.from(m[1], 'base64').toString('utf8'); } catch { return false; }
+  const got = crypto.createHash('sha256').update(decoded).digest();
+  return crypto.timingSafeEqual(BASIC_HASH, got);
+}
 const CSP = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 // ------------------------------------------------------------------ routes
@@ -220,6 +245,12 @@ route('POST', '/api/open-data-folder', () => { if (process.platform === 'win32')
 // ------------------------------------------------------------------ server
 const server = http.createServer(async (req, res) => {
   try {
+    // Container/reverse-proxy health check (does not expose the session token or data).
+    if (req.method === 'GET' && (req.url === '/healthz' || req.url.startsWith('/healthz?'))) return send(res, 200, { ok: true, app: 'videowise', version: VERSION });
+    if (!isAuthorized(req)) {
+      res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Videowise", charset="UTF-8"', 'Cache-Control': 'no-store', 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Authentification requise');
+    }
     if (!allowedHosts().has(String(req.headers.host || '').toLowerCase())) return send(res, 421, 'Hôte refusé');
     const url = new URL(req.url, `http://${req.headers.host}`);
     let p; try { p = decodeURIComponent(url.pathname); } catch { return send(res, 400, 'Adresse invalide'); }
@@ -314,7 +345,7 @@ let attempt = 0;
 server.on('error', async (e) => {
   if (e.code === 'EADDRINUSE' || e.code === 'EACCES') { // port taken, or reserved by Windows (Hyper-V ranges)
     if (e.code === 'EADDRINUSE' && await alreadyRunning(PORT)) { console.log(`Videowise tourne déjà : http://127.0.0.1:${PORT}`); openBrowser(`http://127.0.0.1:${PORT}`); process.exit(0); }
-    if (++attempt <= 10) { PORT += 1; return server.listen(PORT, '127.0.0.1'); }
+    if (++attempt <= 10) { PORT += 1; return server.listen(PORT, LISTEN_HOST); }
   }
   console.error('Démarrage impossible :', e.message); process.exit(1);
 });
@@ -337,4 +368,4 @@ process.on('uncaughtException', (e) => { console.error('[erreur inattendue]', sc
 await checkLock();
 await initFfmpeg(); // detected once here, never in the middle of a request
 PORT = BASE_PORT;
-server.listen(PORT, '127.0.0.1');
+server.listen(PORT, LISTEN_HOST);

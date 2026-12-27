@@ -105,4 +105,12 @@ test('audio model chips: voice, duration, options and reference requirements', (
   assert.deepEqual(modelChips(music), ['Musique', '3–600 s', 'Instrumental']);
   assert.equal(modelFamily(tts).id, 'eleven');
   assert.equal(modelFamily(iso).id, 'audio-other');
+  assert.equal(modelFamily({ kind: 'audio', label: 'Seed Audio 1.5 · Audio depuis description', caps: { engine: 'bytedance' } }).id, 'seed-audio');
+  assert.equal(modelFamily({ kind: 'audio', label: 'Gemini 3.8 Flash TTS · Synthèse vocale', caps: { engine: 'google' } }).id, 'gemini');
+  assert.equal(modelFamily({ kind: 'audio', label: 'Speech 2.6 HD · Synthèse vocale', caps: { engine: 'minimax' } }).id, 'minimax');
+  assert.equal(modelFamily({ kind: 'audio', label: 'HeyGen Voice 1 · Synthèse vocale', caps: { engine: 'heygen' } }).id, 'heygen');
+  const seed = { kind: 'audio', label: 'Seed Audio 1.5 · Audio avec références', caps: { audioKind: 'audio-gen', requiresPrompt: true, refs: { image: { max: 1 }, video: { max: 1 }, audio: { max: 6 }, anyOf: [['image', 'video', 'audio']] } } };
+  assert.deepEqual(modelChips(seed), ['Audio génératif', 'Réf. 1 image / 1 vidéo / 6 audios']);
+  const seed10 = { kind: 'audio', label: 'Seed Audio 1.0 · Audio depuis description', caps: { audioKind: 'audio-gen', voices: ['a', 'b'], refs: { image: { max: 1 }, video: { max: 0 }, audio: { max: 3 } } } };
+  assert.deepEqual(modelChips(seed10), ['Audio génératif', '2 voix', 'Réf. 1 image / 3 audios']);
 });

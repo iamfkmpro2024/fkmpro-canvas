@@ -36,6 +36,7 @@ export function estimateCost(model, params, items = []) {
   }
   if (model.kind === 'audio') {
     if (p.per === '1000chars') return { amount: null, unit: p.unit || '$', provider: model.provider, label: 'devis Wivy requis (au nombre de caractères)' };
+    if (p.per === 'minute') return { amount: null, unit: p.unit || '$', provider: model.provider, label: 'devis Wivy requis (tarif à la minute)' };
     if (p.per === 'second') { const sec = Number(params.seconds) || 5; return { amount: Math.round(p.amount * sec * 1000) / 1000, unit: p.unit || '$', provider: model.provider }; }
     return { amount: Math.round(p.amount * 1000) / 1000, unit: p.unit || '$', provider: model.provider };
   }
